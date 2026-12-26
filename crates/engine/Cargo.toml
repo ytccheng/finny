@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 kalino-base = { path = "../base" }
+kalino-companion = { path = "../companion" }
 kalino-desktop = { path = "../desktop" }
 kalino-judge = { path = "../judge" }
 kalino-models = { path = "../models" }

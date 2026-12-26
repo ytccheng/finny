@@ -1850,6 +1850,11 @@ impl Planner for VLMPlanner {
         Ok(check_answer(&me.answer(Value::Object(body))?.0))
     }
 
+    // [finny hook]
+    fn side_reply(&self, prompt: &str) -> Result<String, Failed> {
+        Ok(self.shared.question(prompt, 128)?.0)
+    }
+
     /// The user's words have stopped changing: send the conversation as it will read once they are final, through the
     /// newest picture a request has carried since the last reply, as a prefill in the background.
     fn warm(&self, words: &str) -> bool {

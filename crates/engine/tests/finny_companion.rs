@@ -1,0 +1,658 @@
+//! Integration tests for Finny Task 4: `Planner::side_reply`, dual-channel engine routing,
+//! explicit-stop-only hooks (`no_hand_stop`), `pet_stop`, and companion TTS/pet state sync.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use kalino_base::protocol::{Action, Decision, Observation, Plan, Screen, Step};
+use kalino_companion::{
+    AudioClip, AudioSink, CompanionRuntime, CompanionSettings, TtsBackend, TtsEngine, VoicePersona,
+};
+use kalino_desktop::drive::{done, Desktop, Outcome, Trouble};
+use kalino_engine::live::{live_core, live_voice_core, Live, Setup};
+use kalino_engine::machine::{Core, CoreConfig};
+use kalino_planner::brief::{Call, Failed, Planner};
+use serde_json::{json, Value};
+
+fn temp_dir_for(tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "finny_engine_test_{}_{}_{}",
+        std::process::id(),
+        tag,
+        n
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Recording TTS backend that captures every synthesized (text, persona) pair without network/audio.
+struct RecordingTts {
+    spoken: Arc<Mutex<Vec<(String, VoicePersona)>>>,
+    cvar: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl RecordingTts {
+    fn new() -> (Arc<Self>, Arc<Mutex<Vec<(String, VoicePersona)>>>, Arc<(Mutex<usize>, Condvar)>) {
+        let spoken = Arc::new(Mutex::new(Vec::new()));
+        let cvar = Arc::new((Mutex::new(0usize), Condvar::new()));
+        (
+            Arc::new(Self {
+                spoken: Arc::clone(&spoken),
+                cvar: Arc::clone(&cvar),
+            }),
+            spoken,
+            cvar,
+        )
+    }
+}
+
+impl TtsBackend for RecordingTts {
+    fn synthesize(&self, text: &str, persona: VoicePersona) -> Result<AudioClip, String> {
+        self.spoken.lock().unwrap().push((text.to_string(), persona));
+        let (lock, cond) = &*self.cvar;
+        *lock.lock().unwrap() += 1;
+        cond.notify_all();
+        Ok(AudioClip {
+            sample_rate: 24_000,
+            channels: 1,
+            pcm_i16: vec![1, 2, 3, 4],
+        })
+    }
+}
+
+struct SilentSink;
+
+impl AudioSink for SilentSink {
+    fn play(&self, _clip: &AudioClip, _is_cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn make_test_companion(
+    dir: &PathBuf,
+) -> (
+    Arc<CompanionRuntime>,
+    Arc<Mutex<Vec<(String, VoicePersona)>>>,
+    Arc<(Mutex<usize>, Condvar)>,
+) {
+    let (tts, spoken, cvar) = RecordingTts::new();
+    let rt = Arc::new(CompanionRuntime::with_components(
+        dir.join("companion.json"),
+        CompanionSettings::default(),
+        Arc::new(TtsEngine::with_backend(tts)),
+        Arc::new(SilentSink),
+    ));
+    (rt, spoken, cvar)
+}
+
+fn wait_for_spoken(
+    spoken: &Arc<Mutex<Vec<(String, VoicePersona)>>>,
+    cvar: &Arc<(Mutex<usize>, Condvar)>,
+    needle: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    let (lock, cond) = &**cvar;
+    let mut guard = lock.lock().unwrap();
+    loop {
+        if spoken.lock().unwrap().iter().any(|(t, _)| t.contains(needle)) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (next, _) = cond.wait_timeout(guard, deadline - now).unwrap();
+        guard = next;
+    }
+}
+
+/// Configurable fake desktop for engine integration tests.
+struct FakeDesktop {
+    execute_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    executed_started: Arc<(Mutex<bool>, Condvar)>,
+    execute_count: Arc<AtomicUsize>,
+    emit_hand_and_esc: bool,
+    hand_calls: AtomicI64,
+    esc_calls: AtomicI64,
+    pet_payloads: Arc<Mutex<Vec<Value>>>,
+}
+
+impl FakeDesktop {
+    fn new(execute_gate: Option<Arc<(Mutex<bool>, Condvar)>>, emit_hand_and_esc: bool) -> Arc<Self> {
+        Arc::new(Self {
+            execute_gate,
+            executed_started: Arc::new((Mutex::new(false), Condvar::new())),
+            execute_count: Arc::new(AtomicUsize::new(0)),
+            emit_hand_and_esc,
+            hand_calls: AtomicI64::new(0),
+            esc_calls: AtomicI64::new(0),
+            pet_payloads: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    fn wait_execute_started(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cond) = &*self.executed_started;
+        let mut guard = lock.lock().unwrap();
+        while !*guard {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = cond.wait_timeout(guard, deadline - now).unwrap();
+            guard = next;
+        }
+        true
+    }
+}
+
+impl Desktop for FakeDesktop {
+    fn observe(&self, obs_id: &str, t: f64) -> Result<Observation, Trouble> {
+        Ok(Observation {
+            obs_id: obs_id.to_string(),
+            t: t.into(),
+            clock: String::new(),
+            tz: String::new(),
+            frontmost: "TestApp".into(),
+            focused: "w1".into(),
+            windows: Vec::new(),
+            elements: Vec::new(),
+            screen: Screen {
+                width: 1280.0.into(),
+                height: 720.0.into(),
+                scale: 1.0.into(),
+                origin: "top-left".into(),
+            },
+            image: String::new(),
+        })
+    }
+
+    fn focused_id(&self) -> Result<String, Trouble> {
+        Ok("w1".into())
+    }
+
+    fn execute(&self, _a: &Action, _rest: bool) -> Result<Outcome, Trouble> {
+        self.execute_count.fetch_add(1, Ordering::SeqCst);
+        {
+            let (lock, cond) = &*self.executed_started;
+            *lock.lock().unwrap() = true;
+            cond.notify_all();
+        }
+        if let Some(gate) = &self.execute_gate {
+            let (lock, cond) = &**gate;
+            let mut guard = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*guard && Instant::now() < deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let (next, _) = cond.wait_timeout(guard, left).unwrap();
+                guard = next;
+            }
+        }
+        Ok(done())
+    }
+
+    fn serves(&self, name: &str) -> bool {
+        matches!(name, "user_hand" | "user_escapes" | "show")
+    }
+
+    fn user_hand(&self, after: i64) -> Result<Option<(i64, i64)>, Trouble> {
+        if !self.emit_hand_and_esc {
+            thread::sleep(Duration::from_millis(50));
+            return Ok(Some((0, 0)));
+        }
+        if after < 0 {
+            return Ok(Some((0, 0)));
+        }
+        thread::sleep(Duration::from_millis(15));
+        let n = self.hand_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(Some((n, n)))
+    }
+
+    fn user_escapes(&self, after: i64) -> Result<Option<(i64, i64)>, Trouble> {
+        if !self.emit_hand_and_esc {
+            thread::sleep(Duration::from_millis(50));
+            return Ok(Some((0, 0)));
+        }
+        if after < 0 {
+            return Ok(Some((0, 0)));
+        }
+        thread::sleep(Duration::from_millis(15));
+        let n = self.esc_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(Some((n, n)))
+    }
+
+    fn pet(&self, fields: &Value) {
+        self.pet_payloads.lock().unwrap().push(fields.clone());
+    }
+}
+
+/// Scripted mock planner supporting `plan` and `side_reply`.
+struct MockPlanner {
+    plan_count: AtomicUsize,
+    side_reply_response: Mutex<Result<String, String>>,
+    side_prompts: Arc<Mutex<Vec<String>>>,
+    say_on_second: Option<String>,
+}
+
+impl MockPlanner {
+    fn new(side_reply: &str) -> Arc<Self> {
+        Arc::new(Self {
+            plan_count: AtomicUsize::new(0),
+            side_reply_response: Mutex::new(Ok(side_reply.to_string())),
+            side_prompts: Arc::new(Mutex::new(Vec::new())),
+            say_on_second: None,
+        })
+    }
+}
+
+impl Planner for MockPlanner {
+    fn plan(&self, _req: &Plan) -> Result<Decision, Failed> {
+        let n = self.plan_count.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            let mut args = kalino_base::protocol::Json::new();
+            args.insert("x".into(), json!(100));
+            args.insert("y".into(), json!(100));
+            args.insert("button".into(), json!("left"));
+            args.insert("count".into(), json!(1));
+            Ok(Decision {
+                kind: "act".into(),
+                step: Some(Step {
+                    kind: "click".into(),
+                    args,
+                    label: "整理第二步表格".into(),
+                    ..Step::default()
+                }),
+                ..Decision::default()
+            })
+        } else if let Some(ref say) = self.say_on_second {
+            Ok(Decision {
+                kind: "say".into(),
+                text: say.clone(),
+                ..Decision::default()
+            })
+        } else {
+            Ok(Decision {
+                kind: "done".into(),
+                text: "done".into(),
+                ..Decision::default()
+            })
+        }
+    }
+
+    fn side_reply(&self, prompt: &str) -> Result<String, Failed> {
+        self.side_prompts.lock().unwrap().push(prompt.to_string());
+        match &*self.side_reply_response.lock().unwrap() {
+            Ok(s) => Ok(s.clone()),
+            Err(e) => Err(Failed::Runtime(e.clone())),
+        }
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn test_no_hand_stop_ignores_mouse_presses_and_esc() {
+    let dir = temp_dir_for("no_hand_stop");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let desktop = FakeDesktop::new(Some(Arc::clone(&gate)), true);
+    let planner = MockPlanner::new("FEEDBACK|一切顺利");
+    let (companion, _, _) = make_test_companion(&dir);
+
+    let mut live = Live::new(
+        desktop.clone(),
+        planner,
+        Box::new(Core::new("test", live_core(), None)),
+        &dir.join("trace.jsonl"),
+        Setup {
+            no_hand_stop: true,
+            companion: Some(companion),
+            ..Setup::default()
+        },
+    )
+    .unwrap();
+
+    let desk_wait = desktop.clone();
+    let release = Arc::clone(&gate);
+    let releaser = thread::spawn(move || {
+        assert!(desk_wait.wait_execute_started(Duration::from_secs(3)));
+        // Hold action open long enough for aggressive mouse/Esc events to fire if enabled
+        thread::sleep(Duration::from_millis(120));
+        let (lock, cond) = &*release;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+    });
+
+    let res = live.run("帮我整理桌面", 5.0, &[], 0.0, None);
+    releaser.join().unwrap();
+
+    assert_eq!(res.status, "done", "task must finish without pausing or stopping");
+    assert_eq!(res.hand, 0, "hand takeover count must remain 0 when no_hand_stop=true");
+    assert_eq!(desktop.execute_count.load(Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_pet_stop_halts_active_task() {
+    let dir = temp_dir_for("pet_stop");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let desktop = FakeDesktop::new(Some(Arc::clone(&gate)), false);
+    let planner = MockPlanner::new("FEEDBACK|进行中");
+    let (companion, spoken, spoken_cvar) = make_test_companion(&dir);
+
+    let mut live = Live::new(
+        desktop.clone(),
+        planner,
+        Box::new(Core::new("test", live_core(), None)),
+        &dir.join("trace.jsonl"),
+        Setup {
+            no_hand_stop: true,
+            companion: Some(companion.clone()),
+            ..Setup::default()
+        },
+    )
+    .unwrap();
+
+    let shared = live.s.clone();
+    let desk_wait = desktop.clone();
+    let release = Arc::clone(&gate);
+    let stopper = thread::spawn(move || {
+        assert!(desk_wait.wait_execute_started(Duration::from_secs(3)));
+        shared.pet_stop();
+        // Release execute so worker finishes promptly
+        let (lock, cond) = &*release;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+    });
+
+    let res = live.run("帮我整理文档", 5.0, &[], 0.0, None);
+    stopper.join().unwrap();
+
+    assert!(
+        matches!(res.status.as_str(), "stopped" | "cancelled"),
+        "expected stopped/cancelled after pet_stop, got {}",
+        res.status
+    );
+    assert!(
+        live.s.controlled().iter().any(|(_, kind)| kind == "stop"),
+        "gate must record stop control"
+    );
+    let ack = VoicePersona::FemaleCute.ack_stopped();
+    assert!(
+        wait_for_spoken(&spoken, &spoken_cvar, ack, Duration::from_secs(2)),
+        "expected spoken stop confirmation '{ack}', got {:?}",
+        *spoken.lock().unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_busy_speech_routes_side_channel_without_interrupting_core() {
+    let dir = temp_dir_for("busy_side");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let desktop = FakeDesktop::new(Some(Arc::clone(&gate)), false);
+    let planner = MockPlanner::new("FEEDBACK|正在整理第二步啦！");
+    let (companion, spoken, spoken_cvar) = make_test_companion(&dir);
+
+    let cfg = CoreConfig {
+        session: true,
+        ..live_voice_core()
+    };
+    let mut live = Live::new(
+        desktop.clone(),
+        planner.clone(),
+        Box::new(Core::new("test", cfg, None)),
+        &dir.join("trace.jsonl"),
+        Setup {
+            no_hand_stop: true,
+            companion: Some(companion.clone()),
+            ..Setup::default()
+        },
+    )
+    .unwrap();
+
+    let desk_wait = desktop.clone();
+    let release = Arc::clone(&gate);
+    let spoken_ref = Arc::clone(&spoken);
+    let spoken_cv_ref = Arc::clone(&spoken_cvar);
+    let shared_for_check = live.s.clone();
+    let version_before = Arc::new(AtomicI64::new(-1));
+    let version_after = Arc::new(AtomicI64::new(-1));
+    let vb = Arc::clone(&version_before);
+    let va = Arc::clone(&version_after);
+
+    let listen: kalino_engine::live::Listen = Box::new(move |begin| {
+        assert!(desk_wait.wait_execute_started(Duration::from_secs(3)));
+        vb.store(shared_for_check.core_state().version, Ordering::SeqCst);
+
+        // Deliver partial then final speech while Core is busy executing
+        let mut u = begin();
+        (u.heard)("进行到哪", false, false);
+        thread::sleep(Duration::from_millis(30));
+        (u.heard)("进行到哪一步了？", true, false);
+        (u.done)(Default::default());
+
+        assert!(
+            wait_for_spoken(&spoken_ref, &spoken_cv_ref, "正在整理第二步啦！", Duration::from_secs(3)),
+            "expected side-channel feedback to be spoken, got {:?}",
+            *spoken_ref.lock().unwrap()
+        );
+
+        va.store(shared_for_check.core_state().version, Ordering::SeqCst);
+
+        // Allow the active desktop action to finish naturally
+        let (lock, cond) = &*release;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+        Ok(())
+    });
+
+    let res = live.run("整理季度报表", 5.0, &[], 0.0, Some(listen));
+
+    assert_eq!(res.status, "done", "active task should complete uninterrupted");
+    assert_eq!(
+        version_before.load(Ordering::SeqCst),
+        version_after.load(Ordering::SeqCst),
+        "Core.version must NOT be bumped by side-channel busy speech"
+    );
+    assert!(
+        !planner.side_prompts.lock().unwrap().is_empty(),
+        "Planner::side_reply must be invoked for busy final speech"
+    );
+    let payloads = desktop.pet_payloads.lock().unwrap();
+    assert!(
+        payloads.iter().any(|p| {
+            p.get("pet_text").and_then(Value::as_str) == Some("正在整理第二步啦！")
+        }),
+        "Desktop::pet must receive pet_text for side-channel reply: {payloads:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_busy_stop_phrase_stops_immediately() {
+    let dir = temp_dir_for("busy_stop");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let desktop = FakeDesktop::new(Some(Arc::clone(&gate)), false);
+    let planner = MockPlanner::new("FEEDBACK|不会走到旁路");
+    let (companion, spoken, spoken_cvar) = make_test_companion(&dir);
+
+    let cfg = CoreConfig {
+        session: true,
+        ..live_voice_core()
+    };
+    let mut live = Live::new(
+        desktop.clone(),
+        planner.clone(),
+        Box::new(Core::new("test", cfg, None)),
+        &dir.join("trace.jsonl"),
+        Setup {
+            no_hand_stop: true,
+            companion: Some(companion),
+            ..Setup::default()
+        },
+    )
+    .unwrap();
+
+    let desk_wait = desktop.clone();
+    let release = Arc::clone(&gate);
+    let shared_ref = live.s.clone();
+    let stopped_on_partial = Arc::new(AtomicBool::new(false));
+    let sop = Arc::clone(&stopped_on_partial);
+
+    let listen: kalino_engine::live::Listen = Box::new(move |begin| {
+        assert!(desk_wait.wait_execute_started(Duration::from_secs(3)));
+
+        let mut u = begin();
+        (u.heard)("停止", false, false);
+        // Wait briefly for main loop to process partial stop
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if shared_ref.status() == "stopped" {
+                sop.store(true, Ordering::SeqCst);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Final of the same utterance must not double-speak or restart
+        (u.heard)("停止", true, false);
+        (u.done)(Default::default());
+
+        let (lock, cond) = &*release;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+        Ok(())
+    });
+
+    let res = live.run("整理季度报表", 5.0, &[], 0.0, Some(listen));
+
+    assert!(stopped_on_partial.load(Ordering::SeqCst), "partial '停止' must stop immediately");
+    assert_eq!(res.status, "stopped", "session must remain stopped after stop phrase");
+    assert!(
+        planner.side_prompts.lock().unwrap().is_empty(),
+        "stop phrase must be handled locally with zero LLM latency"
+    );
+    let ack = VoicePersona::FemaleCute.ack_stopped();
+    assert!(wait_for_spoken(&spoken, &spoken_cvar, ack, Duration::from_secs(2)));
+    let ack_count = spoken
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _)| t == ack)
+        .count();
+    assert_eq!(ack_count, 1, "stop confirmation must be spoken exactly once per utterance");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_local_commands_modify_and_verbatim_say() {
+    let dir = temp_dir_for("local_and_modify");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let desktop = FakeDesktop::new(Some(Arc::clone(&gate)), false);
+    let planner = Arc::new(MockPlanner {
+        plan_count: AtomicUsize::new(0),
+        side_reply_response: Mutex::new(Ok("MODIFY|收到，马上改成发给李四！".into())),
+        side_prompts: Arc::new(Mutex::new(Vec::new())),
+        say_on_second: Some("确认要发送邮件给李四吗？".into()),
+    });
+    let (companion, spoken, spoken_cvar) = make_test_companion(&dir);
+
+    let cfg = CoreConfig {
+        session: true,
+        ..live_voice_core()
+    };
+    let mut live = Live::new(
+        desktop.clone(),
+        planner,
+        Box::new(Core::new("test", cfg, None)),
+        &dir.join("trace.jsonl"),
+        Setup {
+            no_hand_stop: true,
+            companion: Some(companion.clone()),
+            ..Setup::default()
+        },
+    )
+    .unwrap();
+
+    // Direct Live control methods exist and persist settings
+    live.set_outfit("sakura");
+    live.set_effect("sparkle");
+    live.set_roam(false);
+    assert_eq!(companion.settings().pet_outfit.id(), "sakura");
+    assert_eq!(companion.settings().pet_effect.id(), "sparkle");
+    assert!(!companion.settings().pet_roam);
+
+    let desk_wait = desktop.clone();
+    let release = Arc::clone(&gate);
+    let shared_ref = live.s.clone();
+    let comp_ref = companion.clone();
+    let version_before_voice_cmd = Arc::new(AtomicI64::new(-1));
+    let version_after_voice_cmd = Arc::new(AtomicI64::new(-1));
+    let vbv = Arc::clone(&version_before_voice_cmd);
+    let vav = Arc::clone(&version_after_voice_cmd);
+    let spoken_ref = Arc::clone(&spoken);
+    let spoken_cv_ref = Arc::clone(&spoken_cvar);
+
+    let listen: kalino_engine::live::Listen = Box::new(move |begin| {
+        assert!(desk_wait.wait_execute_started(Duration::from_secs(3)));
+        vbv.store(shared_ref.core_state().version, Ordering::SeqCst);
+
+        // Local voice switch command while busy must NOT interrupt Core
+        let mut u1 = begin();
+        (u1.heard)("换个冷淡男声", false, false);
+        thread::sleep(Duration::from_millis(20));
+        (u1.heard)("换个冷淡男声", true, false);
+        (u1.done)(Default::default());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && comp_ref.settings().voice != VoicePersona::MaleCool {
+            thread::sleep(Duration::from_millis(10));
+        }
+        vav.store(shared_ref.core_state().version, Ordering::SeqCst);
+
+        // Side-channel MODIFY should speak ack and inject Typed (bumping version)
+        let mut u2 = begin();
+        (u2.heard)("改发给李四", true, false);
+        (u2.done)(Default::default());
+
+        assert!(wait_for_spoken(
+            &spoken_ref,
+            &spoken_cv_ref,
+            "收到，马上改成发给李四！",
+            Duration::from_secs(3),
+        ));
+
+        let (lock, cond) = &*release;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+        Ok(())
+    });
+
+    let res = live.run("发邮件给张三", 5.0, &[], 0.0, Some(listen));
+
+    assert_eq!(companion.settings().voice, VoicePersona::MaleCool);
+    assert_eq!(
+        version_before_voice_cmd.load(Ordering::SeqCst),
+        version_after_voice_cmd.load(Ordering::SeqCst),
+        "local voice command must not bump Core.version"
+    );
+    assert_eq!(res.status, "replied");
+    assert!(
+        wait_for_spoken(
+            &spoken,
+            &spoken_cvar,
+            "确认要发送邮件给李四吗？",
+            Duration::from_secs(2),
+        ),
+        "Effect::Say must be spoken verbatim: {:?}",
+        *spoken.lock().unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

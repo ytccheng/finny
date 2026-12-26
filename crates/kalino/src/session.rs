@@ -98,6 +98,13 @@ pub struct Options {
     pub conversation: bool,              // the terminal shows what the user needs, not every line of the trace
     pub timeout: f64,
     pub out: String,
+    // [finny hook] companion & desktop pet switches
+    pub hand_stop: bool,
+    pub no_tts: bool,
+    pub companion_voice: String,
+    pub outfit: String,
+    pub effect: String,
+    pub no_pet: bool,
 }
 
 impl Default for Options {
@@ -122,6 +129,9 @@ impl Default for Options {
             blind: false, act_most: kalino_planner::chatgpt::ACT_MOST as i64,
             dangerously_skip_approvals: Vec::new(), check_done: 0, watch: String::new(), conversation: false,
             timeout: 600.0, out: String::new(),
+            // [finny hook]
+            hand_stop: false, no_tts: false, companion_voice: String::new(), outfit: String::new(),
+            effect: String::new(), no_pet: false,
         }
     }
 }

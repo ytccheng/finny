@@ -802,6 +802,11 @@ impl Desktop for AgentDesktop {
         self.inner.send_in_order(json!({"voice": speaking}));
     }
 
+    // [finny hook]
+    fn pet(&self, fields: &Value) {
+        self.inner.send_in_order(fields.clone());
+    }
+
     fn listen(&self, on: bool, unless_within: Option<f64>) -> Result<(), Trouble> {
         let body = match unless_within {
             Some(s) => json!({"on": on, "unless_within": s}),

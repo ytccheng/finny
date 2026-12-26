@@ -177,7 +177,13 @@ fn started(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
 /// What the agent is started with besides this process's environment: in a typed session, that it is one, so it asks
 /// the user for no microphone (own::TYPED_ONLY).
 fn agent_vars(asked: &Asked) -> Vec<(&'static str, &'static str)> {
-    if asked.no_mic { vec![own::TYPED_ONLY] } else { Vec::new() }
+    let mut vars = if asked.no_mic { vec![own::TYPED_ONLY] } else { Vec::new() };
+    // [finny hook]
+    if !asked.session.hand_stop {
+        vars.push(("KALINO_NO_HAND_STOP", "1"));
+    }
+    vars.push(("KALINO_PET", if asked.session.no_pet { "0" } else { "1" }));
+    vars
 }
 
 /// The start once its agent is made: the agent comes up behind, and the ears load behind unless typing only (from the

@@ -639,10 +639,33 @@ fn run(r: Run) -> i32 {
     } else {
         Arc::new(Timeline::new(Some(Echo::Terminal(terminal.clone()))))
     };
+    // [finny hook]
+    let (no_hand_stop, companion) = {
+        let path = kalino_companion::default_path();
+        let mut settings = kalino_companion::CompanionSettings::load(&path);
+        if o.no_tts {
+            settings.tts_enabled = false;
+        }
+        if let Some(v) = kalino_companion::VoicePersona::from_id(&o.companion_voice) {
+            settings.voice = v;
+        }
+        if let Some(outfit) = kalino_companion::OutfitId::from_id(&o.outfit) {
+            settings.pet_outfit = outfit;
+        }
+        if let Some(effect) = kalino_companion::EffectId::from_id(&o.effect) {
+            settings.pet_effect = effect;
+        }
+        let no_hand_stop = !o.hand_stop && settings.no_hand_stop;
+        let tts = Arc::new(kalino_companion::TtsEngine::from_settings(&settings));
+        let sink = kalino_companion::default_audio_sink();
+        let rt = Arc::new(kalino_companion::CompanionRuntime::with_components(path, settings, tts, sink));
+        (no_hand_stop, Some(rt))
+    };
     let mut live = match Live::new(r.desk.clone(), r.made.planner.clone(), Box::new(Core::new(LIVE_SESSION, config, None)),
                                    &r.out.join("trace.jsonl"), Setup { look: o.look, enter: typed, view, watcher, prefill,
                                                                        hold_by_ear, stream_acts: o.stream_acts,
-                                                                       blind: o.blind, ..Setup::default() }) {
+                                                                       blind: o.blind, no_hand_stop, companion,
+                                                                       ..Setup::default() }) {
         Ok(l) => l,
         Err(e) => {
             say(&e.to_string());
@@ -821,6 +844,43 @@ fn beside(r: &Run, live: &Live, terminal: &Arc<Terminal>, made: &Arc<Mutex<Vec<M
     } else {
         m
     };
+    // [finny hook]
+    let pet_shared = live.s.clone();
+    let m = m.with_pet(Box::new(move |kind, e| match kind {
+        "pet_stop" => pet_shared.pet_stop(),
+        "pet_quit" => pet_shared.pet_quit(),
+        "pet_voice" => {
+            if let Some(id) = e.get("voice").or_else(|| e.get("value")).and_then(Value::as_str) {
+                pet_shared.set_voice(id);
+            }
+        }
+        "pet_outfit" => {
+            if let Some(id) = e.get("outfit").or_else(|| e.get("value")).and_then(Value::as_str) {
+                pet_shared.set_outfit(id);
+            }
+        }
+        "pet_effect" => {
+            if let Some(id) = e.get("effect").or_else(|| e.get("value")).and_then(Value::as_str) {
+                pet_shared.set_effect(id);
+            }
+        }
+        "pet_roam" => {
+            if let Some(on) = e.get("roam").or_else(|| e.get("value")).and_then(Value::as_bool) {
+                pet_shared.set_roam(on);
+            }
+        }
+        "pet_mute" => {
+            if let Some(muted) = e.get("mute").or_else(|| e.get("muted")).or_else(|| e.get("value")).and_then(Value::as_bool) {
+                pet_shared.set_mute(muted);
+            }
+        }
+        "pet_panel" => {
+            if let Some(on) = e.get("panel").or_else(|| e.get("value")).and_then(Value::as_bool) {
+                pet_shared.push_pet(json!({"pet_panel": on}));
+            }
+        }
+        _ => {}
+    }));
     menu::beside(Arc::new(Mutex::new(m)), over);
 }
 

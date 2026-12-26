@@ -24,7 +24,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use kalino_base::exceptions::Exception;
@@ -38,6 +38,11 @@ use kalino_base::protocol::{
     TalkChecked, Timer, Typed, YesChecked, CHANGED_UNDER, NAMED_GONE, NAMED_NOWHERE, NAMED_UNREAD, OFF_SCREEN, RAN_IN_PART,
 };
 use kalino_base::protocol::{named_as, waited, window_at, Began, Window, NAMED_COVERED, NO_TARGET, PRESSES};
+// [finny hook]
+use kalino_companion::{
+    build_side_prompt, match_local_command, parse_side_reply, CompanionRuntime, EffectId,
+    LocalCommand, OutfitId, SideRoute, VoicePersona,
+};
 use kalino_desktop::drive::Desktop;
 use kalino_judge::aim::{aim, found, found_in_window, other_than, reads_as, Found, Reading, REACH, REACH_BUDGET,
                         WINDOW_BUDGET};
@@ -692,6 +697,16 @@ pub struct Shared {
     hand_rest: Mutex<f64>,             // HAND_REST, but where a stand-in hand moves faster
     watched: AtomicUsize,              // steps the watcher has looked after
     before: Mutex<String>,             // the screen it saw last, as a data URL
+    // [finny hook]
+    no_hand_stop: bool,
+    companion: Option<Arc<CompanionRuntime>>,
+    companion_stop_gen: AtomicU64,
+    companion_stopped_utterance: AtomicBool,
+    companion_local_utterance: AtomicBool,
+    companion_started_spoken: AtomicBool,
+    companion_said_this_turn: AtomicBool,
+    companion_suppress_stop_say: AtomicBool,
+    companion_pet_state: Mutex<String>,
 }
 
 impl Shared {
@@ -731,6 +746,12 @@ impl Shared {
     /// to end so, and the run's last line written.
     fn end(&self) {
         self.over.store(true, Ordering::SeqCst);
+        // [finny hook]
+        if self.interrupted.load(Ordering::SeqCst) {
+            if let Some(c) = &self.companion {
+                c.cancel_speech();
+            }
+        }
         let shows = lock(&self.shows).clone();
         if let Some(shows) = shows {
             shows.put(None);
@@ -816,6 +837,203 @@ impl Shared {
     pub fn interrupt(&self) {
         self.control("cancel");
         self.interrupted.store(true, Ordering::SeqCst);
+    }
+
+    // [finny hook]
+    /// Forward companion pet state fields (`pet_*`) to the desktop overlay when supported.
+    pub fn push_pet(&self, fields: Value) {
+        if self.serves("show") {
+            self.desktop.pet(&fields);
+        }
+    }
+
+    // [finny hook]
+    fn push_pet_settings(&self) {
+        let Some(c) = &self.companion else { return };
+        let s = c.settings();
+        self.push_pet(json!({
+            "pet_state": "idle",
+            "pet_voice": s.voice.id(),
+            "pet_outfit": s.pet_outfit.id(),
+            "pet_effect": s.pet_effect.id(),
+            "pet_roam": s.pet_roam,
+            "pet_mute": !s.tts_enabled,
+            "pet_speaking": false,
+            "pet_text": "",
+        }));
+    }
+
+    // [finny hook]
+    fn sync_pet_state(&self, status: &str) {
+        if self.companion.is_none() {
+            return;
+        }
+        let mapped = match status {
+            "working" => "working",
+            "choosing" => "asking",
+            "done" => "happy",
+            "stopped" | "paused" | "halted" | "cancelled" | "stuck" => "stopped",
+            "listening" => "listening",
+            _ => "idle",
+        };
+        let mut last = lock(&self.companion_pet_state);
+        if *last != mapped {
+            *last = mapped.to_string();
+            drop(last);
+            self.push_pet(json!({"pet_state": mapped}));
+        }
+    }
+
+    // [finny hook]
+    /// Explicit stop from the desktop pet stop button: closes the gate immediately, stops the
+    /// active task (leaving the session ready for the next request), and speaks confirmation.
+    pub fn pet_stop(&self) {
+        self.companion_stop_gen.fetch_add(1, Ordering::SeqCst);
+        let was_busy = BUSY.contains(&self.status().as_str());
+        let seq = self.control("stop");
+        self.log(Who::USER, "stopped from pet", false, &[]);
+        if let Some(c) = &self.companion {
+            c.cancel_speech();
+            let ack = c.settings().voice.ack_stopped();
+            c.snapshot.set_status("stopped");
+            if was_busy {
+                self.companion_suppress_stop_say.store(true, Ordering::SeqCst);
+            }
+            *lock(&self.companion_pet_state) = "stopped".into();
+            self.push_pet(json!({"pet_state": "stopped", "pet_text": ack}));
+            c.speak(ack);
+        }
+        self.put(Control { t: self.now().into(), kind: "stop".into(), seq });
+    }
+
+    // [finny hook]
+    /// Clean session exit requested from the desktop pet close button.
+    pub fn pet_quit(&self) {
+        self.companion_stop_gen.fetch_add(1, Ordering::SeqCst);
+        if let Some(c) = &self.companion {
+            c.cancel_speech();
+            c.snapshot.set_status("stopped");
+        }
+        self.interrupt();
+        self.events.put(Ev::Talked(0));
+    }
+
+    // [finny hook]
+    /// Switch and persist the companion voice persona without interrupting the active task.
+    pub fn set_voice(&self, id: &str) {
+        let Some(c) = &self.companion else { return };
+        let Some(persona) = VoicePersona::from_id(id) else { return };
+        if let Err(e) = c.set_voice(persona) {
+            self.log(Who::RUNTIME, &format!("companion set_voice failed: {e}"), false, &[]);
+        }
+        let ack = persona.ack_switched();
+        self.push_pet(json!({"pet_voice": persona.id(), "pet_text": ack}));
+        c.speak_with(ack, persona);
+    }
+
+    // [finny hook]
+    /// Switch and persist the desktop pet outfit without interrupting the active task.
+    pub fn set_outfit(&self, id: &str) {
+        let Some(c) = &self.companion else { return };
+        let Some(outfit) = OutfitId::from_id(id) else { return };
+        if let Err(e) = c.set_outfit(outfit) {
+            self.log(Who::RUNTIME, &format!("companion set_outfit failed: {e}"), false, &[]);
+        }
+        let ack = format!("已切换为{}装扮！", outfit.label());
+        self.push_pet(json!({"pet_outfit": outfit.id(), "pet_text": ack}));
+        c.speak(ack);
+    }
+
+    // [finny hook]
+    /// Switch and persist the desktop pet visual effect without interrupting the active task.
+    pub fn set_effect(&self, id: &str) {
+        let Some(c) = &self.companion else { return };
+        let Some(effect) = EffectId::from_id(id) else { return };
+        if let Err(e) = c.set_effect(effect) {
+            self.log(Who::RUNTIME, &format!("companion set_effect failed: {e}"), false, &[]);
+        }
+        let ack = format!("已切换为{}特效！", effect.label());
+        self.push_pet(json!({"pet_effect": effect.id(), "pet_text": ack}));
+        c.speak(ack);
+    }
+
+    // [finny hook]
+    /// Toggle and persist desktop pet autonomous roaming without interrupting the active task.
+    pub fn set_roam(&self, on: bool) {
+        let Some(c) = &self.companion else { return };
+        if let Err(e) = c.set_roam(on) {
+            self.log(Who::RUNTIME, &format!("companion set_roam failed: {e}"), false, &[]);
+        }
+        let ack = if on { "好哒，开始自由跑动啦！" } else { "好哒，先在原地待机！" };
+        self.push_pet(json!({"pet_roam": on, "pet_text": ack}));
+        c.speak(ack);
+    }
+
+    // [finny hook]
+    /// Mute or unmute companion TTS and persist without interrupting the active task.
+    pub fn set_mute(&self, muted: bool) {
+        let Some(c) = &self.companion else { return };
+        if let Err(e) = c.set_mute(muted) {
+            self.log(Who::RUNTIME, &format!("companion set_mute failed: {e}"), false, &[]);
+        }
+        if muted {
+            self.push_pet(json!({"pet_mute": true, "pet_speaking": false, "pet_text": "已静音"}));
+        } else {
+            let ack = "语音已恢复！";
+            self.push_pet(json!({"pet_mute": false, "pet_text": ack}));
+            c.speak(ack);
+        }
+    }
+
+    // [finny hook]
+    /// Mid-task side-channel worker: answers progress/chat without touching `Core`, or smoothly
+    /// injects a `Typed` modification if the user asked to change the active goal.
+    /// Falls back to a persona-styled progress template on planner error or >2s timeout.
+    fn handle_side_reply(&self, user_text: String, stop_gen: u64) {
+        let Some(c) = self.companion.clone() else { return };
+        let snap = c.snapshot.read();
+        let persona = c.settings().voice;
+        let prompt = build_side_prompt(persona, &snap, &user_text);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let planner = self.planner();
+        let _ = std::thread::Builder::new()
+            .name("side-reply-llm".into())
+            .spawn(move || {
+                let res = model(|| planner.side_reply(&prompt));
+                let _ = tx.send(res);
+            });
+        let route = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(raw)) => parse_side_reply(&raw, persona, &snap, &user_text),
+            Ok(Err(err)) => {
+                self.log(Who::RUNTIME, &format!("side_reply fallback: {err}"), true, &[]);
+                SideRoute::Feedback(persona.fallback_progress(&snap))
+            }
+            Err(_) => {
+                self.log(Who::RUNTIME, "side_reply timed out (>2s), using fallback", true, &[]);
+                SideRoute::Feedback(persona.fallback_progress(&snap))
+            }
+        };
+        if self.is_over() || self.companion_stop_gen.load(Ordering::SeqCst) != stop_gen {
+            return;
+        }
+        match route {
+            SideRoute::Feedback(reply) => {
+                self.log(Who::ASSISTANT, &format!("side feedback: {reply}"), false, &[]);
+                self.chat("assistant", &reply, "", "", "");
+                self.push_pet(json!({"pet_text": reply}));
+                c.speak(reply);
+            }
+            SideRoute::Modify { ack, text } => {
+                self.log(Who::ASSISTANT, &format!("side modify: {ack}"), false, &[]);
+                self.push_pet(json!({"pet_text": ack}));
+                c.speak(ack);
+                c.snapshot.set_goal(&text);
+                self.put(Typed { t: self.now().into(), text });
+            }
+            SideRoute::Ignore => {
+                self.log(Who::RUNTIME, "side reply: ignored", true, &[]);
+            }
+        }
     }
 
     fn put(&self, ev: impl Into<Event>) {
@@ -1361,6 +1579,10 @@ impl Shared {
 
     /// Wait until the user's pointer has been still for HAND_REST (at once when it is).
     fn rest_hand(&self) {
+        // [finny hook]
+        if self.no_hand_stop {
+            return;
+        }
         let mut told = false;
         loop {
             let left = *lock(&self.hand_at) + *lock(&self.hand_rest) - self.now();
@@ -1408,6 +1630,17 @@ impl Shared {
         }
         let why = if reason.is_empty() { String::new() } else { format!(" ({reason})") };
         self.log(Who::EXECUTOR, &format!("{} {status}{why}", a.action_id), status == "done", &[]);
+        // [finny hook]
+        if status == "done" && a.kind != "wait" {
+            if let Some(c) = &self.companion {
+                let step_desc = if !a.label.is_empty() {
+                    a.label.clone()
+                } else {
+                    lx::caption(&a.kind, &a.target, &a.args, "")
+                };
+                c.snapshot.record_step(step_desc);
+            }
+        }
         let returning = lock(&self.core).returning.clone();
         if (status == "done" || status == "failed") && a.kind != "wait" && a.action_id != returning {
             self.view.step(&lx::did_line(&a.kind, &a.target, &a.args, &a.label), status == "done");
@@ -2220,6 +2453,10 @@ impl Shared {
     /// The user's hand: a click, a scroll or a key press while a request is under way takes over (the gate shuts at
     /// once and the core pauses); the pointer only moving holds the next action until it has been still.
     fn watch_hand(self: &Arc<Self>) {
+        // [finny hook]
+        if self.no_hand_stop {
+            return;
+        }
         let got = caught(|| -> Result<(), Fell> {
             let Some(mut seen) = self.poll(|after| self.desktop.user_hand(after), -1)? else { return Ok(()) };
             while !self.over.load(Ordering::SeqCst) {
@@ -2250,6 +2487,10 @@ impl Shared {
     /// The user pressed Esc: the gate shuts at once and the request under way stops; twice in quick succession
     /// pauses the whole session.
     fn watch_esc(self: &Arc<Self>) {
+        // [finny hook]
+        if self.no_hand_stop {
+            return;
+        }
         let got = caught(|| -> Result<(), Fell> {
             let Some(mut got) = self.poll(|after| self.desktop.user_escapes(after), -1)? else { return Ok(()) };
             while !self.over.load(Ordering::SeqCst) {
@@ -2410,13 +2651,20 @@ pub struct Setup {
     /// Within a batch, a step goes without the screen coming to rest before a key, a text typed or a named click whose
     /// name is found (run_action); off, the screen comes to rest as before.
     pub blind: bool,
+    // [finny hook]
+    /// When true, mouse/keyboard activity and Esc do not pause or stop active tasks.
+    pub no_hand_stop: bool,
+    // [finny hook]
+    /// Optional Finny companion runtime for TTS, voice personas, outfits/effects, and side-channel replies.
+    pub companion: Option<Arc<CompanionRuntime>>,
 }
 
 /// A run with no look, nothing typed, no watcher, no reading ahead, shown nowhere, on the machine's clock.
 impl Default for Setup {
     fn default() -> Setup {
         Setup { look: false, enter: false, view: Arc::new(Quiet), watcher: None, prefill: false, clock: Arc::new(Real),
-                mark: String::new(), hold_by_ear: None, stream_acts: false, blind: false }
+                mark: String::new(), hold_by_ear: None, stream_acts: false, blind: false,
+                no_hand_stop: false, companion: None }
     }
 }
 
@@ -2468,6 +2716,7 @@ impl Live {
             setup.mark
         };
         let clock = setup.clock;
+        let companion = setup.companion;
         let s = Arc::new(Shared {
             t0: clock.now(),
             trace: Mutex::new(Some(file)),
@@ -2520,8 +2769,31 @@ impl Live {
             hand_rest: Mutex::new(HAND_REST),
             watched: AtomicUsize::new(0),
             before: Mutex::default(),
+            // [finny hook]
+            no_hand_stop: setup.no_hand_stop,
+            companion: companion.clone(),
+            companion_stop_gen: AtomicU64::new(0),
+            companion_stopped_utterance: AtomicBool::new(false),
+            companion_local_utterance: AtomicBool::new(false),
+            companion_started_spoken: AtomicBool::new(false),
+            companion_said_this_turn: AtomicBool::new(false),
+            companion_suppress_stop_say: AtomicBool::new(false),
+            companion_pet_state: Mutex::new("idle".into()),
             clock: clock.clone(),
         });
+        // [finny hook]
+        if let Some(ref c) = companion {
+            let weak = Arc::downgrade(&s);
+            c.set_on_speaking(Arc::new(move |speaking, text| {
+                if let Some(shared) = weak.upgrade() {
+                    shared.push_pet(json!({
+                        "pet_speaking": speaking,
+                        "pet_text": text,
+                    }));
+                }
+            }));
+            s.push_pet_settings();
+        }
         let wall = clock.wall();
         Ok(Live { s, core, timers: BinaryHeap::new(), n: 0, pending: Arc::default(), talking: 0,
                   doing: (String::new(), 0.0), planners: vec![planner], says: Vec::new(), wall,
@@ -2530,6 +2802,41 @@ impl Live {
 
     pub fn now(&self) -> f64 {
         self.s.now()
+    }
+
+    // [finny hook]
+    pub fn pet_stop(&self) {
+        self.s.pet_stop();
+    }
+
+    // [finny hook]
+    pub fn pet_quit(&self) {
+        self.s.pet_quit();
+    }
+
+    // [finny hook]
+    pub fn set_voice(&self, id: &str) {
+        self.s.set_voice(id);
+    }
+
+    // [finny hook]
+    pub fn set_outfit(&self, id: &str) {
+        self.s.set_outfit(id);
+    }
+
+    // [finny hook]
+    pub fn set_effect(&self, id: &str) {
+        self.s.set_effect(id);
+    }
+
+    // [finny hook]
+    pub fn set_roam(&self, on: bool) {
+        self.s.set_roam(on);
+    }
+
+    // [finny hook]
+    pub fn set_mute(&self, muted: bool) {
+        self.s.set_mute(muted);
     }
 
     /// A thread that ends with the run on its own: a watcher or a listener (they stop once over).
@@ -2553,11 +2860,14 @@ impl Live {
         self.s.log(Who::RUNTIME, "start", false, &[("wall", json!(r3(self.wall)))]);
         let ending = Ending(self.s.clone());         // whatever ends it, from here on, ends it as a run ends
         self.deliver(Event::Start(Start { t: self.now().into() }));
-        if self.s.serves("user_hand") {
-            self.spawn("hand", |s| s.watch_hand());
-        }
-        if self.s.serves("user_escapes") {
-            self.spawn("esc", |s| s.watch_esc());
+        // [finny hook]
+        if !self.s.no_hand_stop {
+            if self.s.serves("user_hand") {
+                self.spawn("hand", |s| s.watch_hand());
+            }
+            if self.s.serves("user_escapes") {
+                self.spawn("esc", |s| s.watch_esc());
+            }
         }
         if self.s.enter {
             self.s.typing.store(true, Ordering::SeqCst);
@@ -2721,21 +3031,27 @@ impl Live {
         match self.s.events.take(wait) {
             Some(Ev::Talked(n)) => self.talking += n,
             Some(Ev::Streamed(ev)) => {
+                let prev_status = self.s.status();
                 let effects = self.core.stream(ev);
                 *lock(&self.s.core) = self.core.state();
                 for e in effects {
                     self.effect(e);
                 }
+                // [finny hook]
+                self.on_core_state_updated(&prev_status);
             }
             Some(Ev::Gone(key)) => {
                 lock(&self.pending).remove(&key);
             }
             Some(Ev::Event(ev)) => {
                 let answers = ev.clone();
-                self.deliver(ev);
+                // [finny hook]
+                let intercepted = self.deliver_checked(ev);
                 self.answered(&answers);
                 match answers {
-                    Event::Speech(w) if self.prefill && w.lull && !w.r#final && !w.text.is_empty() => self.read_ahead(&w.text),
+                    Event::Speech(w) if !intercepted && self.prefill && w.lull && !w.r#final && !w.text.is_empty() => {
+                        self.read_ahead(&w.text)
+                    }
                     Event::Began(b) => self.s.show_begun(&b.request),
                     _ => {}
                 }
@@ -2767,15 +3083,205 @@ impl Live {
     }
 
     pub fn deliver(&mut self, ev: Event) {
+        let _ = self.deliver_checked(ev);
+    }
+
+    // [finny hook]
+    /// Deliver an event, returning `true` when intercepted by the companion speech router.
+    fn deliver_checked(&mut self, ev: Event) -> bool {
+        if let Event::Speech(ref s) = ev {
+            if self.intercept_speech(s) {
+                return true;
+            }
+        }
+        self.deliver_to_core(ev);
+        false
+    }
+
+    // [finny hook]
+    fn deliver_to_core(&mut self, ev: Event) {
         if let (Some(hold), Event::Speech(_)) = (self.hold_by_ear, &ev) {
             let always = self.s.always.load(Ordering::SeqCst);
             self.core.set_hold(if always { hold } else { 0.0 });
         }
+        let prev_status = self.s.status();
         let effects = self.core.handle(ev);
         *lock(&self.s.core) = self.core.state();
         for e in effects {
             self.effect(e);
         }
+        self.on_core_state_updated(&prev_status);
+    }
+
+    // [finny hook]
+    /// Dual-channel speech router hook executed BEFORE `Core::handle`:
+    /// 1. Explicit stop phrases stop immediately (once per utterance, zero LLM latency).
+    /// 2. Local companion commands (voice/outfit/effect/roam/mute) apply without disturbing `Core`.
+    /// 3. Mid-task speech while `Core` is `working` (and not finishing its own idle utterance, and not
+    ///    `choosing` for safety confirmation) cancels TTS on partial and routes finals to `side_reply`.
+    fn intercept_speech(&mut self, s: &kalino_base::protocol::Speech) -> bool {
+        let Some(c) = self.s.companion.clone() else {
+            return false;
+        };
+        let core_state = self.s.core_state();
+        let is_working = core_state.status == "working";
+        let is_busy = BUSY.contains(&core_state.status.as_str());
+
+        if let Some(cmd) = match_local_command(&s.text) {
+            match cmd {
+                LocalCommand::Stop => {
+                    let already = self.s.companion_stopped_utterance.swap(true, Ordering::SeqCst);
+                    if !already {
+                        self.s.companion_stop_gen.fetch_add(1, Ordering::SeqCst);
+                        c.cancel_speech();
+                        if is_busy {
+                            let seq = self.s.control("stop");
+                            let ack = c.settings().voice.ack_stopped();
+                            c.snapshot.set_status("stopped");
+                            self.s.companion_suppress_stop_say.store(true, Ordering::SeqCst);
+                            *lock(&self.s.companion_pet_state) = "stopped".into();
+                            self.s.push_pet(json!({"pet_state": "stopped", "pet_text": ack}));
+                            c.speak(ack);
+                            self.deliver_to_core(Event::Control(Control {
+                                t: s.t,
+                                kind: "stop".into(),
+                                seq,
+                            }));
+                        }
+                    }
+                    if s.r#final {
+                        self.s.companion_stopped_utterance.store(false, Ordering::SeqCst);
+                        self.s.companion_local_utterance.store(false, Ordering::SeqCst);
+                    }
+                    return true;
+                }
+                LocalCommand::SetVoice(v) => {
+                    if !s.r#final {
+                        self.s.companion_local_utterance.store(true, Ordering::SeqCst);
+                        c.cancel_speech();
+                    } else {
+                        self.s.companion_local_utterance.store(false, Ordering::SeqCst);
+                        self.s.set_voice(v.id());
+                    }
+                    return true;
+                }
+                LocalCommand::SetOutfit(o) => {
+                    if !s.r#final {
+                        self.s.companion_local_utterance.store(true, Ordering::SeqCst);
+                        c.cancel_speech();
+                    } else {
+                        self.s.companion_local_utterance.store(false, Ordering::SeqCst);
+                        self.s.set_outfit(o.id());
+                    }
+                    return true;
+                }
+                LocalCommand::SetEffect(e) => {
+                    if !s.r#final {
+                        self.s.companion_local_utterance.store(true, Ordering::SeqCst);
+                        c.cancel_speech();
+                    } else {
+                        self.s.companion_local_utterance.store(false, Ordering::SeqCst);
+                        self.s.set_effect(e.id());
+                    }
+                    return true;
+                }
+                LocalCommand::SetRoam(on) => {
+                    if !s.r#final {
+                        self.s.companion_local_utterance.store(true, Ordering::SeqCst);
+                        c.cancel_speech();
+                    } else {
+                        self.s.companion_local_utterance.store(false, Ordering::SeqCst);
+                        self.s.set_roam(on);
+                    }
+                    return true;
+                }
+                LocalCommand::SetMute(muted) => {
+                    if !s.r#final {
+                        self.s.companion_local_utterance.store(true, Ordering::SeqCst);
+                        c.cancel_speech();
+                    } else {
+                        self.s.companion_local_utterance.store(false, Ordering::SeqCst);
+                        self.s.set_mute(muted);
+                    }
+                    return true;
+                }
+            }
+        }
+
+        if self.s.companion_stopped_utterance.load(Ordering::SeqCst) {
+            if s.r#final {
+                self.s.companion_stopped_utterance.store(false, Ordering::SeqCst);
+            }
+            return true;
+        }
+        if s.r#final {
+            self.s.companion_local_utterance.store(false, Ordering::SeqCst);
+        } else if self.s.companion_local_utterance.load(Ordering::SeqCst) {
+            return true;
+        }
+
+        // While actively executing a committed task (and not waiting on CheckYes in "choosing",
+        // nor still receiving partials for the initial idle utterance that started this task):
+        if is_working && !core_state.speaking {
+            if !s.r#final {
+                if !lx::says_nothing(&s.text) {
+                    c.cancel_speech();
+                }
+                return true;
+            }
+            if lx::says_nothing(&s.text) {
+                return true;
+            }
+            c.cancel_speech();
+            let user_text = s.text.clone();
+            let stop_gen = self.s.companion_stop_gen.load(Ordering::SeqCst);
+            self.s.work("side-reply".into(), None, move |shared| {
+                shared.handle_side_reply(user_text, stop_gen);
+            });
+            return true;
+        }
+
+        // Idle or "choosing" or ongoing initial utterance: barge-in TTS on non-empty speech.
+        if !s.r#final && !lx::says_nothing(&s.text) {
+            c.cancel_speech();
+        }
+        false
+    }
+
+    // [finny hook]
+    fn on_core_state_updated(&self, prev_status: &str) {
+        let Some(c) = &self.s.companion else { return };
+        let st = self.s.core_state();
+        if st.status == "working" {
+            if !st.segments.is_empty() && !self.s.companion_started_spoken.swap(true, Ordering::SeqCst) {
+                let goal = st
+                    .segments
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .filter(|t| !t.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                c.snapshot.set_goal(goal);
+                c.snapshot.set_status("working");
+                self.s.companion_said_this_turn.store(false, Ordering::SeqCst);
+                self.s.companion_suppress_stop_say.store(false, Ordering::SeqCst);
+                let ack = c.settings().voice.ack_start();
+                c.speak(ack);
+            } else if prev_status != "working" {
+                c.snapshot.set_status("working");
+            }
+        } else {
+            self.s.companion_started_spoken.store(false, Ordering::SeqCst);
+            if st.status != prev_status {
+                c.snapshot.set_status(&st.status);
+                if st.status == "done" && !self.s.companion_said_this_turn.load(Ordering::SeqCst) {
+                    let ack = c.settings().voice.ack_done();
+                    self.s.push_pet(json!({"pet_state": "happy", "pet_text": ack}));
+                    c.speak(ack);
+                }
+            }
+        }
+        self.s.sync_pet_state(&st.status);
     }
 
     /// A worker's reply is in: what it answers is no longer pending (an action's look still awaits the screen's rest).
@@ -2864,6 +3370,15 @@ impl Live {
                 if !returning {
                     self.s.chat("assistant", &said, "", if a.label == said { "" } else { &a.label }, "");
                 }
+                // [finny hook]
+                if !returning && a.kind != "wait" {
+                    if let Some(c) = &self.s.companion {
+                        let step_desc = if !a.label.is_empty() { a.label.clone() } else { said.clone() };
+                        c.snapshot.set_current_step(&step_desc);
+                        c.snapshot.set_status("working");
+                        self.s.push_pet(json!({"pet_state": "working", "pet_text": step_desc}));
+                    }
+                }
                 self.show_standing();                  // before the step runs: while it does, the view keeps still
                 let (on, after, more, next) = {
                     let c = lock(&self.s.core);
@@ -2890,6 +3405,16 @@ impl Live {
                 self.s.chat("assistant", &say.text, "", "", "");
                 self.s.view.said(&say.text);
                 self.s.log(Who::ASSISTANT, &say.text, false, &[]);
+                // [finny hook]
+                if let Some(c) = &self.s.companion {
+                    let suppress = say.text == tr("Okay, stopped.", &[])
+                        && self.s.companion_suppress_stop_say.swap(false, Ordering::SeqCst);
+                    if !suppress && !say.text.trim().is_empty() {
+                        self.s.companion_said_this_turn.store(true, Ordering::SeqCst);
+                        self.s.push_pet(json!({"pet_text": say.text}));
+                        c.speak(&say.text);
+                    }
+                }
             }
             Effect::StartTimer(t) => {
                 self.n += 1;

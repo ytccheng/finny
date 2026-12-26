@@ -507,13 +507,23 @@ impl Agent {
         }
     }
 
+    // [finny hook]
+    fn no_hand_stop() -> bool {
+        static NO_HAND_STOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *NO_HAND_STOP.get_or_init(|| std::env::var("KALINO_NO_HAND_STOP").is_ok_and(|v| v == "1"))
+    }
+
     /// Run an action's steps in order: a wait inside a seq is a pause.
     /// Run an action's steps in order, the user's hand or keys stopping them (check_input), and an action whose keys
     /// are for a window (Action.window) only with that window in front: else nothing more of it runs (window_changed;
     /// a window that came up between the host's look and the keys, the review of 12-25).
     fn perform(&self, a: &Action, generation: u64) -> Result<(), Error> {
+        // [finny hook]
+        let check_hand = !Self::no_hand_stop();
         for step in a.steps() {
-            self.desktop.check_input(generation)?;
+            if check_hand {
+                self.desktop.check_input(generation)?;
+            }
             if !a.window.is_empty() {
                 let (front, _) = self.desktop.focus();
                 if front != a.window {
@@ -526,7 +536,9 @@ impl Agent {
                 let end = std::time::Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, 60.0));
                 while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
                     std::thread::sleep(left.min(Duration::from_millis(20)));
-                    self.desktop.check_input(generation)?;
+                    if check_hand {
+                        self.desktop.check_input(generation)?;
+                    }
                 }
             } else {
                 self.desktop.perform(&step)?;

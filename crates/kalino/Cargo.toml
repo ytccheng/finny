@@ -18,6 +18,7 @@ kalino-models = { path = "../models" }
 kalino-desktop = { path = "../desktop" }
 kalino-judge = { path = "../judge" }
 kalino-planner = { path = "../planner" }
+kalino-companion = { path = "../companion" }
 kalino-engine = { path = "../engine" }
 kalino-voice = { path = "../voice" }
 serde_json = { version = "1", features = ["preserve_order"] }

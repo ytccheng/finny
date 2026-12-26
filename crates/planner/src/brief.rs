@@ -615,6 +615,13 @@ pub trait Planner: Send + Sync {
         Err(Failed::Unable("this model cannot take a second look"))
     }
 
+    // [finny hook]
+    /// Single-turn text-only reply for mid-task companion side-channel feedback (no screenshot,
+    /// no conversation history mutation).
+    fn side_reply(&self, _prompt: &str) -> Result<String, Failed> {
+        Err(Failed::Unable("this planner does not support side_reply"))
+    }
+
     /// The user's words have stopped changing: prefill the conversation as it will read once they are final. False
     /// when there is nothing to warm.
     fn warm(&self, _words: &str) -> bool {

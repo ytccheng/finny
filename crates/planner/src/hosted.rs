@@ -704,6 +704,14 @@ impl<F: Format> Planner for HostedPlanner<F> {
         Ok(check_answer(&reply_text(&Value::Array(r.content))))
     }
 
+    // [finny hook]
+    fn side_reply(&self, prompt: &str) -> Result<String, Failed> {
+        let me = &self.shared;
+        let r = me.question(prompt, "").map_err(Failed::Client)?;
+        me.record(&mut me.lock(), "side_reply", &r, true);
+        Ok(reply_text(&Value::Array(r.content)))
+    }
+
     /// The ledger's file is read with the lock let go: another process may hold the ledger while it counts a call.
     fn spend(&self) -> Json {
         let me = &self.shared;

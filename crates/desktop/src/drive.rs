@@ -172,6 +172,11 @@ pub trait Desktop: Send + Sync {
     /// Whether the user is speaking.
     fn voice(&self, _speaking: bool) {}
 
+    // [finny hook]
+    /// Push Finny desktop pet companion fields (`pet_speaking`, `pet_text`, `pet_state`,
+    /// `pet_voice`, `pet_outfit`, `pet_effect`, `pet_roam`, `pet_mute`) to `POST /show`.
+    fn pet(&self, _fields: &Value) {}
+
     /// The pictures of a desktop that pushes the screen as it changes (an agent's /watch stream): coming (`on`: the user
     /// has begun to speak, a look will follow, and its picture is there by then) or not (the run waits for the user:
     /// the agent takes no picture meanwhile). A look while they do not come starts them again and waits for the first.

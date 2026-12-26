@@ -112,6 +112,19 @@ pub fn build_parser_for(data: &Path) -> Parser {
     so.arg(&["--port"]).kind(INT).help("the agent's port (a free one by default)");
     so.arg(&["--timeout"]).kind(FLOAT).help("the most seconds to run");
     so.arg(&["--out"]).help(&format!("the record's folder, {} by default", data.join("runs").join("<time>").display()));
+    // [finny hook]
+    so.arg(&["--hand-stop"]).store_true().help("restore upstream mouse/keyboard/Esc auto-pause");
+    so.arg(&["--no-tts"]).store_true().help("disable companion voice TTS feedback");
+    so.arg(&["--voice"]).dest("companion_voice")
+        .choices(&["female_cute", "female_cool", "female_warm", "male_cute", "male_cool", "male_warm"])
+        .help("companion voice persona (female_cute, female_cool, female_warm, male_cute, male_cool, male_warm)");
+    so.arg(&["--outfit"])
+        .choices(&["ocean", "sakura", "mint", "lavender", "honey", "noir"])
+        .help("desktop pet outfit preset (ocean, sakura, mint, lavender, honey, noir)");
+    so.arg(&["--effect"])
+        .choices(&["aura", "sparkle", "cyber", "flame", "minimal"])
+        .help("desktop pet visual effect preset (aura, sparkle, cyber, flame, minimal)");
+    so.arg(&["--no-pet"]).store_true().help("disable Finny floating desktop pet mode");
 
     let gp = ap.command("login", "pick the model and give what it needs: your ChatGPT plan (Plus or Pro, signed in \
                                   in the browser), an API with your key, or your own server; kalino starts with it");
@@ -307,6 +320,19 @@ fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
     lp.arg(&["--out"]).help("the record's folder, runs/live/<time> by default");
     lp.arg(&["--dangerously-skip-approvals"]).metavar("KINDS").kind(SKIPPED)
         .help(&format!("do these without asking first: all, or some of {kinds} (comma-separated)"));
+    // [finny hook]
+    lp.arg(&["--hand-stop"]).store_true().help("restore upstream mouse/keyboard/Esc auto-pause");
+    lp.arg(&["--no-tts"]).store_true().help("disable companion voice TTS feedback");
+    lp.arg(&["--tts-voice"]).dest("companion_voice")
+        .choices(&["female_cute", "female_cool", "female_warm", "male_cute", "male_cool", "male_warm"])
+        .help("companion voice persona (female_cute, female_cool, female_warm, male_cute, male_cool, male_warm)");
+    lp.arg(&["--outfit"])
+        .choices(&["ocean", "sakura", "mint", "lavender", "honey", "noir"])
+        .help("desktop pet outfit preset (ocean, sakura, mint, lavender, honey, noir)");
+    lp.arg(&["--effect"])
+        .choices(&["aura", "sparkle", "cyber", "flame", "minimal"])
+        .help("desktop pet visual effect preset (aura, sparkle, cyber, flame, minimal)");
+    lp.arg(&["--no-pet"]).store_true().help("disable Finny floating desktop pet mode");
 }
 
 // ---------------------------------------------------------------------------------------------- what the line is read as
@@ -386,6 +412,13 @@ pub fn options(ns: &Namespace) -> Options {
         dangerously_skip_approvals: list(ns, "dangerously_skip_approvals", &d.dangerously_skip_approvals),
         check_done: number(ns, "check_done", d.check_done), watch: text(ns, "watch", &d.watch),
         conversation: d.conversation, timeout: real(ns, "timeout", d.timeout), out: text(ns, "out", &d.out),
+        // [finny hook]
+        hand_stop: ns.get("hand_stop").is_some_and(Value::flag),
+        no_tts: ns.get("no_tts").is_some_and(Value::flag),
+        companion_voice: text(ns, "companion_voice", &d.companion_voice),
+        outfit: text(ns, "outfit", &d.outfit),
+        effect: text(ns, "effect", &d.effect),
+        no_pet: ns.get("no_pet").is_some_and(Value::flag),
     }
 }
 
@@ -407,6 +440,13 @@ pub fn asked(ns: &Namespace) -> Asked {
         api_think_cap: number(ns, "think_cap", s.api_think_cap),
         timeout: real(ns, "timeout", s.timeout), stream_acts: on(ns, "stream_acts", s.stream_acts),
         blind: on(ns, "blind", s.blind), act_most: number(ns, "act_most", s.act_most).max(1),
+        // [finny hook]
+        hand_stop: ns.get("hand_stop").is_some_and(Value::flag),
+        no_tts: ns.get("no_tts").is_some_and(Value::flag),
+        companion_voice: text(ns, "companion_voice", &s.companion_voice),
+        outfit: text(ns, "outfit", &s.outfit),
+        effect: text(ns, "effect", &s.effect),
+        no_pet: ns.get("no_pet").is_some_and(Value::flag),
         ..s
     };
     Asked { api: text(ns, "api", &d.api), model: text(ns, "model", &d.model), model_url: text(ns, "model_url", &d.model_url),

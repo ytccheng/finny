@@ -35,6 +35,9 @@ pub type Hand<P> = Box<dyn FnMut(P, &str) + Send>;
 pub type List = Box<dyn Fn(&str, &Cfg) -> Option<(Vec<String>, bool)> + Send>;
 /// Where a line said goes.
 pub type Say = Box<dyn Fn(&str) + Send>;
+// [finny hook]
+/// Callback for companion / desktop pet `/inbox` events (`pet_*`).
+pub type PetEvent = Box<dyn Fn(&str, &Value) + Send>;
 
 /// A browser sign-in under way: the page to open, the port on the agent's machine its answer comes back to, and the
 /// grant (kept) from that answer; why not.
@@ -108,6 +111,8 @@ pub struct Providers<P> {
     hand: Hand<P>,
     list: List,
     say: Say,
+    // [finny hook]
+    pet: Option<PetEvent>,
 }
 
 /// The models a provider serves for the menu (List): of a built-in paid API, those Kalino has prices for (the ones
@@ -153,7 +158,7 @@ impl<P> Providers<P> {
                                    email: String::new(), note: String::new(), tone: String::new(),
                                    known: (String::new(), Cfg::new()), signin: None, plan: Plan::default(), desk: None,
                                    none: None, make, hand,
-                                   list, say };
+                                   list, say, pet: None };
         menu.known = menu.kept();
         Ok(menu)
     }
@@ -161,6 +166,13 @@ impl<P> Providers<P> {
     /// On this desktop: what is said goes to its chat, the menu to its menu, and its inbox is read (beside).
     pub fn on(mut self, desk: Arc<dyn Desktop>) -> Providers<P> {
         self.desk = Some(desk);
+        self
+    }
+
+    // [finny hook]
+    /// Register a handler for companion / desktop pet `/inbox` events (`pet_*`).
+    pub fn with_pet(mut self, pet: PetEvent) -> Providers<P> {
+        self.pet = Some(pet);
         self
     }
 
@@ -335,6 +347,13 @@ impl<P> Providers<P> {
     pub fn handle(&mut self, e: &Value) -> Result<(), SettingsError> {
         let kind = e.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
         let what = e.get("kind").and_then(Value::as_str).unwrap_or("");
+        // [finny hook]
+        if what.starts_with("pet_") {
+            if let Some(pet) = &self.pet {
+                pet(what, e);
+            }
+            return Ok(());
+        }
         if what == "signin" {
             return self.signed(&object(e.get("query")));
         }
