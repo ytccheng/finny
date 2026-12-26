@@ -12,6 +12,11 @@ path = "src/lib.rs"
 name = "kalino"
 path = "src/main.rs"
 
+# [finny hook]
+[[bin]]
+name = "finny"
+path = "src/main.rs"
+
 [dependencies]
 kalino-base = { path = "../base" }
 kalino-models = { path = "../models" }
