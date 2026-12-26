@@ -699,7 +699,8 @@ impl PetState {
                 self.mood,
                 PetMood::Working | PetMood::Listening | PetMood::Speaking | PetMood::Happy
             )
-            || (self.roam_enabled && self.vx.abs() > 1.0);
+            || matches!(self.action, PetAction::Walk | PetAction::Run)
+            || self.fall_vy.abs() > 0.01;
         if active {
             30
         } else {
@@ -823,7 +824,7 @@ impl PetState {
                     self.hop_cooldown = 0.55;
                     self.squash_x = 0.91;
                     self.squash_y = 1.10;
-                } else if self.mood == PetMood::Idle && !self.hovering && self.roam_enabled {
+                } else if self.mood == PetMood::Idle && can_roam {
                     self.jump_y = 0.5;
                     self.jump_vy = 165.0;
                     self.hop_cooldown = 5.5 + self.next_rand() * 4.5;
@@ -930,6 +931,13 @@ impl PetState {
 
     fn visual_jump_y(&self) -> f64 {
         self.jump_y.clamp(0.0, 36.0)
+    }
+
+    /// Character-local horizontal iris offset; compensates for `flip_x` in `draw_character`
+    /// so positive `look_x` always shifts pupils rightward in screen space.
+    fn local_gaze_offset_x(&self) -> f32 {
+        let flip_x = if self.facing_right { -1.0_f32 } else { 1.0_f32 };
+        self.look_x as f32 * 2.1 * flip_x
     }
 
     fn ground_window_y(&self) -> f64 {
@@ -1998,7 +2006,7 @@ impl PetState {
 
         // Big sparkling anime eyes! Positioned cleanly below the arched bangs.
         let happy_eyes = self.mood == PetMood::Happy || self.pat_timer > 0.0;
-        let lx = self.look_x as f32 * 2.1;
+        let lx = self.local_gaze_offset_x();
         let ly = self.look_y as f32 * 1.6;
 
         for side in [-1.0_f32, 1.0_f32] {
@@ -2834,7 +2842,128 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Visual verification helper: writes 3x2 contact sheet PNG to scratch directory"]
+    fn test_eye_gaze_points_in_facing_direction() {
+        let area = Rect::new(0.0, 0.0, 1920.0, 1040.0);
+        let mut pet = PetState::new(area);
+
+        // Moving left: screen-space gaze must point left (< 0)
+        pet.facing_right = false;
+        pet.vx = -WALK_SPEED;
+        for i in 0..40 {
+            pet.tick(0.05, i as f64 * 0.05, 0.0, false);
+        }
+        assert!(!pet.facing_right);
+        let flip_left = if pet.facing_right { -1.0_f32 } else { 1.0_f32 };
+        let screen_gaze_left = pet.local_gaze_offset_x() * flip_left;
+        assert!(
+            screen_gaze_left < -0.2,
+            "facing left should shift pupils leftward in screen space, got {}",
+            screen_gaze_left
+        );
+        assert!(
+            pet.local_gaze_offset_x() < -0.2,
+            "local gaze should point forward (-x) in character-local coords"
+        );
+
+        // Moving right: screen-space gaze must point right (> 0), NOT double-negated left!
+        pet.x = 200.0;
+        pet.facing_right = true;
+        pet.vx = WALK_SPEED;
+        for i in 40..80 {
+            pet.tick(0.05, i as f64 * 0.05, 0.0, false);
+        }
+        assert!(pet.facing_right);
+        let flip_right = if pet.facing_right { -1.0_f32 } else { 1.0_f32 };
+        let screen_gaze_right = pet.local_gaze_offset_x() * flip_right;
+        assert!(
+            screen_gaze_right > 0.2,
+            "facing right should shift pupils rightward in screen space, got {}",
+            screen_gaze_right
+        );
+        assert!(
+            pet.local_gaze_offset_x() < -0.2,
+            "local gaze should still point forward (-x) before flip_x mirror"
+        );
+
+        // Hovering: gaze centers smoothly toward 0
+        for i in 80..120 {
+            pet.tick(0.05, i as f64 * 0.05, 0.0, true);
+        }
+        assert!(
+            pet.local_gaze_offset_x().abs() < 0.02,
+            "hovering should center eye gaze, got {}",
+            pet.local_gaze_offset_x()
+        );
+    }
+
+    #[test]
+    fn test_recommended_fps_throttles_when_resting() {
+        let area = Rect::new(0.0, 0.0, 1920.0, 1040.0);
+        let mut pet = PetState::new(area);
+        pet.set_effect(PetEffect::Minimal);
+
+        // Walking along bottom edge => 30fps
+        pet.tick(0.033, 0.1, 0.0, false);
+        assert_eq!(pet.action, PetAction::Walk);
+        assert_eq!(pet.recommended_fps(), 30);
+
+        // Working / running => 30fps
+        pet.set_mood(PetMood::Working, 0.2);
+        pet.tick(0.033, 0.25, 0.0, false);
+        assert_eq!(pet.action, PetAction::Run);
+        assert_eq!(pet.recommended_fps(), 30);
+
+        // Stopped with roam_enabled still true (stale non-zero vx) => must throttle to 10fps
+        pet.set_mood(PetMood::Stopped, 0.3);
+        pet.tick(0.033, 0.35, 0.0, false);
+        assert_eq!(pet.action, PetAction::Idle);
+        assert_eq!(
+            pet.recommended_fps(),
+            10,
+            "Stopped pet should throttle to 10fps even with roam_enabled=true"
+        );
+
+        // Asking while stationary => 10fps
+        pet.set_mood(PetMood::Asking, 0.4);
+        pet.tick(0.033, 0.45, 0.0, false);
+        assert_eq!(pet.action, PetAction::Idle);
+        assert_eq!(
+            pet.recommended_fps(),
+            10,
+            "Asking pet should throttle to 10fps when not moving"
+        );
+
+        // Pat jump while Stopped => 30fps mid-air, then 10fps after landing & particles fade
+        pet.set_mood(PetMood::Stopped, 0.5);
+        pet.pat(0.5);
+        pet.tick(0.033, 0.55, 0.0, false);
+        assert_eq!(pet.recommended_fps(), 30, "jumping pet must run at 30fps");
+        for i in 1..100 {
+            pet.tick(0.05, 0.55 + i as f64 * 0.05, 0.0, false);
+        }
+        assert_eq!(
+            pet.recommended_fps(),
+            10,
+            "settled pet after pat jump should drop back to 10fps"
+        );
+
+        // Idle with roaming disabled => 10fps
+        pet.set_mood(PetMood::Idle, 6.0);
+        pet.set_roam(false);
+        pet.tick(0.033, 6.05, 0.0, false);
+        assert_eq!(pet.action, PetAction::Idle);
+        assert_eq!(pet.recommended_fps(), 10);
+
+        // Idle with roam enabled in narrow work area that cannot roam => 10fps
+        pet.set_roam(true);
+        pet.set_work_area(Rect::new(0.0, 0.0, CANVAS_W, CANVAS_H));
+        pet.tick(0.033, 6.1, 0.0, false);
+        assert_eq!(pet.action, PetAction::Idle);
+        assert_eq!(pet.recommended_fps(), 10);
+    }
+
+    #[test]
+    #[ignore = "Visual verification helper: writes 3x2 contact sheet PNG (set FINNY_PREVIEW_OUT or defaults to temp dir)"]
     fn export_outfit_previews() {
         let area = Rect::new(0.0, 0.0, 1920.0, 1040.0);
         let scale = 2.0;
@@ -2946,11 +3075,15 @@ mod tests {
             }
         }
 
-        let out_path = "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/ed656d15-f13c-4780-b6f6-06dae28d6349/scratch/finny_pet_outfits_preview.png";
-        if let Some(parent) = std::path::Path::new(out_path).parent() {
-            std::fs::create_dir_all(parent).expect("create scratch dir");
+        let out_path = std::env::var_os("FINNY_PREVIEW_OUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("finny_pet_outfits_preview.png"));
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).expect("create preview dir");
+            }
         }
-        let file = std::fs::File::create(out_path).expect("create preview PNG");
+        let file = std::fs::File::create(&out_path).expect("create preview PNG");
         let w = std::io::BufWriter::new(file);
         let mut encoder = png::Encoder::new(w, sheet_w as u32, sheet_h as u32);
         encoder.set_color(png::ColorType::Rgba);
