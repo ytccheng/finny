@@ -46,13 +46,23 @@ const ZH_NEGATION_PREFIXES: &[&str] = &[
 ];
 
 const ZH_STOP_STEMS: &[&str] = &[
+    "取消当前任务",
+    "全部停止",
+    "停止执行",
+    "停止任务",
+    "停掉任务",
+    "取消任务",
+    "中止任务",
     "停下来",
     "停一下",
     "停一停",
     "停止",
     "停下",
     "停手",
+    "停掉",
     "暂停",
+    "取消",
+    "中止",
     "停住",
     "停吧",
     "停了",
@@ -65,20 +75,33 @@ const EN_NEGATED_STOPS: &[&str] = &[
     "please do not stop",
     "please don't pause",
     "please do not pause",
+    "please don't cancel",
+    "please do not cancel",
     "no need to stop",
     "no need to pause",
+    "no need to cancel",
+    "don't cancel task",
+    "do not cancel task",
     "don't stop",
     "dont stop",
     "do not stop",
     "don't pause",
     "dont pause",
     "do not pause",
+    "don't cancel",
+    "dont cancel",
+    "do not cancel",
     "don't wait",
     "dont wait",
     "do not wait",
     "never stop",
     "never pause",
+    "never cancel",
 ];
+
+fn normalize_lower(text: &str) -> String {
+    text.to_lowercase().replace(['\u{2019}', '\u{2018}'], "'")
+}
 
 fn blank_phrase(haystack: &str, needle: &str) -> String {
     if !haystack.contains(needle) {
@@ -91,7 +114,7 @@ fn blank_phrase(haystack: &str, needle: &str) -> String {
 /// Blank out Chinese and English negated stop phrases (e.g. `"别停"`, `"don't stop"`)
 /// while preserving genuine stop commands such as `"别动"` and `"停止"`.
 fn strip_negated_stops(text: &str) -> String {
-    let mut out = text.to_lowercase();
+    let mut out = normalize_lower(text);
     for &phrase in EN_NEGATED_STOPS {
         out = blank_phrase(&out, phrase);
     }
@@ -120,8 +143,7 @@ fn match_roam(lower: &str, bare: &str) -> Option<bool> {
         "停在原地",
         "固定位置",
         "别乱跑",
-        "不要跑",
-        "别跑了",
+        "不要乱跑",
         "不要走动",
         "停止跑动",
         "关闭跑动",
@@ -139,8 +161,6 @@ fn match_roam(lower: &str, bare: &str) -> Option<bool> {
         "自由跑动",
         "自由活动",
         "自由巡逻",
-        "随便跑",
-        "可以跑了",
         "开始跑动",
         "打开跑动",
         "开启跑动",
@@ -154,10 +174,16 @@ fn match_roam(lower: &str, bare: &str) -> Option<bool> {
         "free roam",
     ];
 
-    if contains_any(bare, ROAM_OFF_ZH) || contains_any(lower, ROAM_OFF_EN) {
+    if contains_any(bare, ROAM_OFF_ZH)
+        || contains_any(lower, ROAM_OFF_EN)
+        || matches!(bare, "别跑了" | "不要跑" | "不要跑了")
+    {
         return Some(false);
     }
-    if contains_any(bare, ROAM_ON_ZH) || contains_any(lower, ROAM_ON_EN) {
+    if contains_any(bare, ROAM_ON_ZH)
+        || contains_any(lower, ROAM_ON_EN)
+        || matches!(bare, "随便跑" | "可以跑了")
+    {
         return Some(true);
     }
     None
@@ -182,6 +208,10 @@ fn match_mute(lower: &str, bare: &str) -> Option<bool> {
         "开声音",
     ];
     const UNMUTE_EN: &[&str] = &[
+        "don't mute",
+        "dont mute",
+        "do not mute",
+        "never mute",
         "turn on voice",
         "enable voice",
         "enable tts",
@@ -254,7 +284,7 @@ fn match_voice(lower: &str, bare: &str) -> Option<VoicePersona> {
         bare,
         &[
             "男声", "女声", "男音", "女音", "音色", "声音", "声线", "语音", "配音", "御姐音",
-            "少年音",
+            "御姐声", "少年音", "少年声",
         ],
     ) || contains_any(lower, &["voice", "persona"]);
     let has_switch_verb = contains_any(bare, &["换", "切", "改", "用", "变成", "调成", "设成"])
@@ -268,7 +298,9 @@ fn match_voice(lower: &str, bare: &str) -> Option<VoicePersona> {
         }
     }
 
-    if !has_voice_noun && !has_switch_verb {
+    // Require an explicit voice noun / voice shorthand so normal desktop tasks
+    // mentioning gender + style (e.g. wallpapers or clothing) are never hijacked.
+    if !has_voice_noun {
         return None;
     }
 
@@ -304,11 +336,6 @@ fn match_voice(lower: &str, bare: &str) -> Option<VoicePersona> {
         || has_ascii_word(lower, "energetic")
         || has_ascii_word(lower, "cheerful");
 
-    // Require either a voice noun or an explicit gender+style pair with switch intent
-    if !has_voice_noun && !(is_male || is_female) {
-        return None;
-    }
-
     match (is_female, is_male, is_cute, is_cool, is_warm) {
         (true, false, true, _, _) => Some(VoicePersona::FemaleCute),
         (true, false, _, true, _) => Some(VoicePersona::FemaleCool),
@@ -317,10 +344,10 @@ fn match_voice(lower: &str, bare: &str) -> Option<VoicePersona> {
         (false, true, _, true, _) => Some(VoicePersona::MaleCool),
         (false, true, _, _, true) => Some(VoicePersona::MaleWarm),
         // Explicit full Chinese style + voice noun without gender defaults to female for cute/warm
-        (false, false, true, false, false) if has_voice_noun && contains_any(bare, &["软萌可爱"]) => {
+        (false, false, true, false, false) if contains_any(bare, &["软萌可爱"]) => {
             Some(VoicePersona::FemaleCute)
         }
-        (false, false, false, false, true) if has_voice_noun && contains_any(bare, &["元气热情"]) => {
+        (false, false, false, false, true) if contains_any(bare, &["元气热情"]) => {
             Some(VoicePersona::FemaleWarm)
         }
         _ => None,
@@ -395,14 +422,27 @@ fn match_outfit(lower: &str, bare: &str) -> Option<OutfitId> {
 fn match_effect(lower: &str, bare: &str) -> Option<EffectId> {
     let has_effect_noun = contains_any(bare, &["特效", "光效", "粒子", "效果", "光环", "拖尾"])
         || contains_any(lower, &["effect", "vfx", "fx"]);
+    let has_specific_effect_name = contains_any(
+        bare,
+        &["星光拖尾", "星光", "赛博脉冲", "元气冲刺", "声波光环", "光环", "拖尾"],
+    );
+    let has_disable_verb = contains_any(
+        bare,
+        &["关闭", "关掉", "取消", "不要", "不用", "别开", "别用", "无特效", "没特效", "去特效", "去掉"],
+    ) || contains_any(
+        lower,
+        &["turn off", "disable", "no effect", "no effects", "effects off", "effect off", "remove effect"],
+    );
+
+    if (has_effect_noun || has_specific_effect_name) && has_disable_verb {
+        return Some(EffectId::Minimal);
+    }
 
     if !has_effect_noun {
         return None;
     }
 
-    if contains_any(bare, &["无特效", "关闭特效", "关掉特效", "极简纯净", "极简", "纯净"])
-        || has_ascii_word(lower, "minimal")
-    {
+    if contains_any(bare, &["极简纯净", "极简", "纯净"]) || has_ascii_word(lower, "minimal") {
         return Some(EffectId::Minimal);
     }
     if contains_any(bare, &["星光拖尾", "星光", "星星", "闪星", "泡泡"])
@@ -436,11 +476,11 @@ pub fn match_local_command(text: &str) -> Option<LocalCommand> {
         return None;
     }
 
-    let lower = text.to_lowercase();
+    let lower = normalize_lower(text);
     let bare = lexicon::bare(text);
 
-    // Handle explicit multi-word roam phrases like "stop roaming" before generic stop check
-    if contains_any(&lower, &["stop roaming"]) {
+    // Handle explicit roam-off phrases containing stop words before generic stop check
+    if contains_any(&bare, &["停止跑动", "停在原地"]) || contains_any(&lower, &["stop roaming"]) {
         return Some(LocalCommand::SetRoam(false));
     }
 
@@ -575,8 +615,15 @@ mod tests {
         assert_eq!(match_local_command("别停下，告诉我进度"), None);
         assert_eq!(match_local_command("不用暂停，我就问一下"), None);
         assert_eq!(match_local_command("别再停了，继续吧"), None);
+        assert_eq!(match_local_command("别取消当前任务"), None);
+        assert_eq!(match_local_command("不要中止任务"), None);
+        assert_eq!(match_local_command("不要全部停止"), None);
         assert_eq!(match_local_command("don't stop, what step are you on?"), None);
+        assert_eq!(match_local_command("don\u{2019}t stop, keep going"), None);
         assert_eq!(match_local_command("do not pause"), None);
+        assert_eq!(match_local_command("don't cancel"), None);
+        assert_eq!(match_local_command("do not cancel"), None);
+        assert_eq!(match_local_command("don\u{2019}t cancel task"), None);
 
         assert_eq!(match_local_command("停止"), Some(LocalCommand::Stop));
         assert_eq!(match_local_command("先停一下"), Some(LocalCommand::Stop));
@@ -584,6 +631,9 @@ mod tests {
         assert_eq!(match_local_command("暂停"), Some(LocalCommand::Stop));
         assert_eq!(match_local_command("别动"), Some(LocalCommand::Stop));
         assert_eq!(match_local_command("stop"), Some(LocalCommand::Stop));
+        assert_eq!(match_local_command("取消当前任务"), Some(LocalCommand::Stop));
+        assert_eq!(match_local_command("中止任务"), Some(LocalCommand::Stop));
+        assert_eq!(match_local_command("全部停止"), Some(LocalCommand::Stop));
     }
 
     #[test]
@@ -655,22 +705,42 @@ mod tests {
             Some(LocalCommand::SetEffect(EffectId::Minimal))
         );
         assert_eq!(
+            match_local_command("关闭光环"),
+            Some(LocalCommand::SetEffect(EffectId::Minimal))
+        );
+        assert_eq!(
+            match_local_command("关掉星光"),
+            Some(LocalCommand::SetEffect(EffectId::Minimal))
+        );
+        assert_eq!(
+            match_local_command("不要特效"),
+            Some(LocalCommand::SetEffect(EffectId::Minimal))
+        );
+        assert_eq!(
             match_local_command("打开声波光环"),
             Some(LocalCommand::SetEffect(EffectId::Aura))
         );
 
         assert_eq!(match_local_command("原地待机"), Some(LocalCommand::SetRoam(false)));
+        assert_eq!(match_local_command("停止跑动"), Some(LocalCommand::SetRoam(false)));
+        assert_eq!(match_local_command("停在原地"), Some(LocalCommand::SetRoam(false)));
         assert_eq!(match_local_command("stop roaming"), Some(LocalCommand::SetRoam(false)));
         assert_eq!(match_local_command("自由跑动"), Some(LocalCommand::SetRoam(true)));
         assert_eq!(match_local_command("静音"), Some(LocalCommand::SetMute(true)));
         assert_eq!(match_local_command("取消静音"), Some(LocalCommand::SetMute(false)));
         assert_eq!(match_local_command("不要静音"), Some(LocalCommand::SetMute(false)));
+        assert_eq!(match_local_command("don't mute"), Some(LocalCommand::SetMute(false)));
+        assert_eq!(match_local_command("do not mute"), Some(LocalCommand::SetMute(false)));
+        assert_eq!(match_local_command("don\u{2019}t mute"), Some(LocalCommand::SetMute(false)));
         assert_eq!(match_local_command("unmute"), Some(LocalCommand::SetMute(false)));
 
         // Normal desktop requests must NOT be hijacked as local commands
         assert_eq!(match_local_command("帮我打开浏览器查一下今天天气"), None);
         assert_eq!(match_local_command("把表格里的字体改成黑色"), None);
         assert_eq!(match_local_command("check my commute time"), None);
+        assert_eq!(match_local_command("帮我换个可爱的女生壁纸"), None);
+        assert_eq!(match_local_command("帮我把衣服换个酷一点的男款"), None);
+        assert_eq!(match_local_command("不要跑这个测试"), None);
     }
 
     #[test]
