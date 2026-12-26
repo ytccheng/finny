@@ -670,8 +670,13 @@ name = "kalino-companion"
 version = "0.2.1"
 dependencies = [
  "kalino-base",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "sha2",
+ "tungstenite",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

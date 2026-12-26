@@ -7,5 +7,13 @@ description = "Finny companion runtime: voice personas, persistent settings, pro
 
 [dependencies]
 kalino-base = { path = "../base" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Media_Audio", "Win32_Foundation"] }
+
