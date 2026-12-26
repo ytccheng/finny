@@ -8,6 +8,8 @@
 use super::ask::ask;
 use super::input::{Input, MARK};
 use super::panel;
+// [finny hook]
+use super::pet_window;
 use super::paint::{lettered, put, text_width};
 use super::screen::{pixels, scale, Dib};
 use crate::agent::Agent;
@@ -85,6 +87,35 @@ fn set(change: impl FnOnce(&mut Settings)) {
     s.save(&settings_file());
 }
 
+// [finny hook]
+pub(super) fn update_settings(change: impl FnOnce(&mut Settings)) {
+    set(change);
+}
+
+// [finny hook]
+pub(super) fn set_panel(on: bool) {
+    panel::show(on);
+    set(|s| s.panel = on);
+}
+
+// [finny hook]
+pub(super) fn quit_now() -> ! {
+    let h = ui().tray.load(Ordering::Relaxed);
+    if h != 0 {
+        let data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(h as *mut _),
+            uID: 1,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+    }
+    crate::place::log("quit from Finny pet");
+    std::process::exit(0);
+}
+
 pub fn init(input: Arc<Input>) {
     let s = Settings::load(&settings_file());
     let _ = UI.set(Ui { input, agent: OnceLock::new(), shown: Mutex::new(Shown::default()),
@@ -123,6 +154,13 @@ pub fn show(what: &Json) {
         *u.status.lock().unwrap() = status.clone(); // the core's providers: the menu's alone
         return;
     }
+    // [finny hook]
+    if what.keys().any(|k| k.starts_with("pet_")) {
+        pet_window::apply_show(what);
+        if what.keys().all(|k| k.starts_with("pet_")) {
+            return;
+        }
+    }
     let now = monotonic();
     {
         let mut s = u.shown.lock().unwrap();
@@ -156,6 +194,15 @@ pub fn show(what: &Json) {
 }
 
 fn caption(text: &str) {
+    // [finny hook]
+    if UI.get().is_some_and(|u| u.settings.lock().unwrap().pet_mode) {
+        if !text.is_empty() {
+            let mut m = Json::new();
+            m.insert("pet_text".into(), json!(text));
+            pet_window::apply_show(&m);
+        }
+        return;
+    }
     let mut m = Json::new();
     m.insert("caption".into(), json!(text));
     show(&m);
@@ -215,7 +262,9 @@ fn render(hwnd: HWND) {
         let px = d.pixels();
         px.fill(0);
         let k = |v: f64| (v * s).round() as i32;
-        if !line.is_empty() {
+        // [finny hook]
+        let pet_mode = u.settings.lock().unwrap().pet_mode;
+        if !pet_mode && !line.is_empty() {
             let size = k(15.0);
             let mut text = line.clone();
             while text_width(&text, size) > w * 4 / 5 && text.chars().count() > 2 {
@@ -226,7 +275,7 @@ fn render(hwnd: HWND) {
                 lay(px, w, h, &l, (w - l.w) / 2, k(36.0), k(8.0));
             }
         }
-        if !cap.is_empty() {
+        if !pet_mode && !cap.is_empty() {
             let size = k(22.0);
             let mut text = cap.clone();
             let mut cut = false;
@@ -376,7 +425,8 @@ fn tray(hwnd: HWND, add: bool) {
             let t = t.get_or_insert_with(|| Tray { mark: TrayMark::new((epoch() * 1e6) as u64), look,
                                                    icon: HICON::default(), due: f64::INFINITY });
             t.look = look;
-            let tip = lang::tr("Kalino: {line}", &[("line", &s.line())]);
+            // [finny hook]
+            let tip = lang::tr("Finny: {line}", &[("line", &s.line())]);
             t.show(hwnd, if add { NIM_ADD } else { NIM_MODIFY }, Some(&tip), heard(agent));
         }
         // Come in while the taskbar takes an icon (a message sent to this window is handled then): done after it.
@@ -461,6 +511,7 @@ fn set_keys(codes: Vec<u16>) {
 fn menu(hwnd: HWND) {
     let Some(agent) = ui().agent.get() else { return };
     let s = agent.menu_state();
+    let pet_mode = ui().settings.lock().unwrap().pet_mode;
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
@@ -478,13 +529,18 @@ fn menu(hwnd: HWND) {
         add(MF_STRING, 3, &lang::tr("Stop what is under way", &[]));
         add(MF_SEPARATOR, 0, "");
         add(MF_STRING, 7, &lang::tr(if panel::shown() { "Hide the conversation" } else { "Show the conversation" }, &[]));
+        // [finny hook]
+        if pet_mode {
+            add(MF_STRING, 8, if pet_window::shown() { "隐藏小鳍桌宠" } else { "显示小鳍桌宠" });
+        }
         add(MF_SEPARATOR, 0, "");
         if keys_watched() {
             add(MF_STRING, 4, &lang::tr("Change the shortcut…", &[]));
             add(MF_STRING, 5, &lang::tr("Reset the shortcut to Right Ctrl", &[]));
             add(MF_SEPARATOR, 0, "");
         }
-        add(MF_STRING, 6, &lang::tr("Quit Kalino", &[]));
+        // [finny hook]
+        add(MF_STRING, 6, &lang::tr("Quit Finny", &[]));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         let _ = SetForegroundWindow(hwnd);
@@ -512,6 +568,10 @@ fn menu(hwnd: HWND) {
                 let on = !panel::shown();
                 panel::show(on);
                 set(|s| s.panel = on);
+            }
+            // [finny hook]
+            8 => {
+                pet_window::show(!pet_window::shown());
             }
             n if n >= FIRST_ACT && n - FIRST_ACT < acts.len() => act(&agent, &acts[n - FIRST_ACT]),
             6 => {
@@ -687,6 +747,11 @@ fn seen_mouse(event: u32, pt: POINT) {
         panel::hand_back();                         // the panel takes the user's clicks and scrolls again
         return;                                     // and moving on it is not the user's hand on the agent's work
     }
+    // [finny hook]
+    if pet_window::contains(pt.x, pt.y) {
+        pet_window::hand_back();
+        return;
+    }
     match event {
         WM_MOUSEMOVE => {
             let now = monotonic();
@@ -719,7 +784,8 @@ fn window(class: PCWSTR, proc_: WNDPROC, ex: WINDOW_EX_STYLE, style: WINDOW_STYL
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let wc = WNDCLASSW { lpfnWndProc: proc_, hInstance: instance, lpszClassName: class, ..Default::default() };
         RegisterClassW(&wc);
-        CreateWindowExW(ex, class, w!("Kalino"), style, 0, 0, size.0, size.1, None, None, Some(instance), None)
+        // [finny hook]
+        CreateWindowExW(ex, class, w!("Finny"), style, 0, 0, size.0, size.1, None, None, Some(instance), None)
             .unwrap_or_default()
     }
 }
@@ -762,19 +828,35 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
         }
     }
     let tw = tray_window.0 as isize;
-    agent.loudness.heard(Box::new(|level| if level >= pose::SPEAKING {
-        post(&ui().tray, WM_VOICE, 0);
+    agent.loudness.heard(Box::new(|level| {
+        // [finny hook]
+        pet_window::on_voice(level);
+        if level >= pose::SPEAKING {
+            post(&ui().tray, WM_VOICE, 0);
+        }
     }));
     *agent.on_change.lock().unwrap() = Some(Arc::new(move || unsafe {
         let _ = PostMessageW(Some(HWND(tw as *mut _)), WM_REFRESH, WPARAM(0), LPARAM(0));
     }));
-    let (shows, place) = {
+    let (shows, place, pet_init) = {
         let s = u.settings.lock().unwrap();
-        (s.panel, s.place)
+        let init = s.pet_mode.then(|| pet_window::PetInit {
+            outfit: s.pet_outfit.clone(),
+            effect: s.pet_effect.clone(),
+            roam: s.pet_roam,
+            pos: s.pet_pos,
+            voice: s.voice.clone(),
+            muted: s.muted,
+        });
+        (s.panel, s.place, init)
     };
     panel::create(place, panel::Asks { menu: || menu(HWND(ui().tray.load(Ordering::Relaxed) as *mut _)),
                                        placed: |at| set(|s| s.place = at) });
     panel::show(shows);
+    // [finny hook]
+    if let Some(init) = pet_init {
+        pet_window::create(agent.clone(), init);
+    }
     tray(tray_window, true);
     crate::place::log(&format!("the screen is {w} by {h} pixels at {:.2} pixels a unit", scale()));
     unsafe {

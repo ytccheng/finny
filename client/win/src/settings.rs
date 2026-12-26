@@ -2,12 +2,41 @@
 //! heard, whether they are heard all the time, whether the conversation panel shows, and where they put it.
 
 use crate::hand::RIGHT_CTRL;
+use crate::pet::{PetEffect, PetOutfit};
 use crate::wire::Json;
 use serde_json::{json, Value};
 use std::path::Path;
 
 /// A left, a top, a width and a height, in logical units.
 pub type Place = [f64; 4];
+
+// [finny hook]
+/// Six canonical Finny voice presets (`id`, Chinese display label), matching `crates/companion/src/persona.rs`.
+pub const VOICE_PRESETS: [(&str, &str); 6] = [
+    ("female_cute", "软萌可爱（女）"),
+    ("female_cool", "清冷御姐（女）"),
+    ("female_warm", "元气热情（女）"),
+    ("male_cute", "阳光少年（男）"),
+    ("male_cool", "高冷沉稳（男）"),
+    ("male_warm", "热情开朗（男）"),
+];
+
+// [finny hook]
+pub const DEFAULT_VOICE: &str = "female_cute";
+pub const DEFAULT_OUTFIT: &str = "ocean";
+pub const DEFAULT_EFFECT: &str = "aura";
+
+// [finny hook]
+/// Whether desktop pet mode is enabled by environment (`KALINO_PET != "0"`).
+pub fn pet_env_enabled() -> bool {
+    std::env::var("KALINO_PET").map_or(true, |v| v.trim() != "0")
+}
+
+// [finny hook]
+pub fn normalize_voice(s: &str) -> Option<&'static str> {
+    let lower = s.trim().to_ascii_lowercase();
+    VOICE_PRESETS.iter().find(|(id, _)| *id == lower).map(|(id, _)| *id)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -17,18 +46,72 @@ pub struct Settings {
     pub panel: bool,
     /// Where the user put the panel and how big they made it; None until they have.
     pub place: Option<Place>,
+    // [finny hook]
+    pub pet_mode: bool,
+    pub pet_outfit: String,
+    pub pet_effect: String,
+    pub pet_roam: bool,
+    pub pet_pos: Option<[f64; 2]>,
+    pub voice: String,
+    pub muted: bool,
 }
 
 impl Settings {
     /// The settings a file holds; what it lacks is as at the first start.
     pub fn of(v: &Value) -> Settings {
+        Self::of_with_pet_env(v, pet_env_enabled())
+    }
+
+    // [finny hook]
+    /// Parse settings with explicit `env_pet` (`KALINO_PET != "0"`): in Clean Pet Mode (`pet_mode == true`),
+    /// `panel` defaults to `false` unless explicitly set in `settings.json`; in `--no-pet` mode (`env_pet == false`),
+    /// `pet_mode` is forced `false` and `panel` defaults to `true`.
+    pub fn of_with_pet_env(v: &Value, env_pet: bool) -> Settings {
         let trigger: Vec<u16> = v["trigger"].as_array().map_or(vec![], |a| {
             a.iter().filter_map(|k| k.as_u64()).filter_map(|k| u16::try_from(k).ok()).collect()
         });
         let place: Vec<f64> = v["place"].as_array().map_or(vec![], |a| a.iter().filter_map(Value::as_f64).collect());
-        Settings { trigger: if trigger.is_empty() { vec![RIGHT_CTRL] } else { trigger },
-                   always: v["always_listen"].as_bool(), panel: v["panel"].as_bool().unwrap_or(true),
-                   place: Place::try_from(place).ok() }
+        let pet_mode = if !env_pet { false } else { v["pet_mode"].as_bool().unwrap_or(true) };
+        let panel = v["panel"].as_bool().unwrap_or(!pet_mode);
+        let pet_outfit = v["pet_outfit"]
+            .as_str()
+            .and_then(PetOutfit::from_id)
+            .map_or(DEFAULT_OUTFIT, PetOutfit::id)
+            .to_string();
+        let pet_effect = v["pet_effect"]
+            .as_str()
+            .and_then(PetEffect::from_id)
+            .map_or(DEFAULT_EFFECT, PetEffect::id)
+            .to_string();
+        let pet_roam = v["pet_roam"].as_bool().unwrap_or(true);
+        let pet_pos = v["pet_pos"].as_array().and_then(|a| {
+            if a.len() == 2 {
+                let x = a[0].as_f64()?;
+                let y = a[1].as_f64()?;
+                (x.is_finite() && y.is_finite()).then_some([x, y])
+            } else {
+                None
+            }
+        });
+        let voice = v["voice"]
+            .as_str()
+            .and_then(normalize_voice)
+            .unwrap_or(DEFAULT_VOICE)
+            .to_string();
+        let muted = v["muted"].as_bool().unwrap_or(false);
+        Settings {
+            trigger: if trigger.is_empty() { vec![RIGHT_CTRL] } else { trigger },
+            always: v["always_listen"].as_bool(),
+            panel,
+            place: Place::try_from(place).ok(),
+            pet_mode,
+            pet_outfit,
+            pet_effect,
+            pet_roam,
+            pet_pos,
+            voice,
+            muted,
+        }
     }
 
     /// The settings as the file holds them. A choice the user has not made is left out: written down with the others,
@@ -44,6 +127,16 @@ impl Settings {
         if let Some(place) = self.place {
             out.insert("place".into(), json!(place));
         }
+        // [finny hook]
+        out.insert("pet_mode".into(), json!(self.pet_mode));
+        out.insert("pet_outfit".into(), json!(self.pet_outfit));
+        out.insert("pet_effect".into(), json!(self.pet_effect));
+        out.insert("pet_roam".into(), json!(self.pet_roam));
+        if let Some(pos) = self.pet_pos {
+            out.insert("pet_pos".into(), json!(pos));
+        }
+        out.insert("voice".into(), json!(self.voice));
+        out.insert("muted".into(), json!(self.muted));
         Value::Object(out)
     }
 
@@ -64,3 +157,98 @@ impl Settings {
         let _ = std::fs::write(file, serde_json::to_vec_pretty(&self.json()).unwrap_or_default());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn clean_pet_mode_defaults_from_null() {
+        let s = Settings::of_with_pet_env(&Value::Null, true);
+        assert!(s.pet_mode);
+        assert!(!s.panel, "Clean Pet Mode must default panel to false");
+        assert_eq!(s.pet_outfit, "ocean");
+        assert_eq!(s.pet_effect, "aura");
+        assert!(s.pet_roam);
+        assert_eq!(s.pet_pos, None);
+        assert_eq!(s.voice, "female_cute");
+        assert!(!s.muted);
+    }
+
+    #[test]
+    fn settings_of_null_matches_clean_pet_mode_when_env_not_zero() {
+        // Unless KALINO_PET=0 is set in the environment, Settings::of(&Value::Null) enables Clean Pet Mode.
+        let env_pet = std::env::var("KALINO_PET").map_or(true, |v| v.trim() != "0");
+        let s = Settings::of(&Value::Null);
+        assert_eq!(s.pet_mode, env_pet);
+        assert_eq!(s.panel, !env_pet);
+        assert_eq!(s.pet_outfit, "ocean");
+        assert_eq!(s.pet_effect, "aura");
+        assert_eq!(s.voice, "female_cute");
+        assert!(s.pet_roam);
+    }
+
+    #[test]
+    fn explicit_panel_true_is_respected_in_pet_mode() {
+        let s = Settings::of_with_pet_env(&json!({"panel": true}), true);
+        assert!(s.pet_mode);
+        assert!(s.panel);
+    }
+
+    #[test]
+    fn no_pet_mode_defaults_panel_to_true() {
+        let s = Settings::of_with_pet_env(&Value::Null, false);
+        assert!(!s.pet_mode);
+        assert!(s.panel, "upstream --no-pet mode must default panel to true");
+
+        let explicit_off = Settings::of_with_pet_env(&json!({"panel": false, "pet_mode": true}), false);
+        assert!(!explicit_off.pet_mode, "KALINO_PET=0 must override persisted pet_mode");
+        assert!(!explicit_off.panel);
+    }
+
+    #[test]
+    fn pet_settings_round_trip_and_file_persistence() {
+        let mut s = Settings::of_with_pet_env(&Value::Null, true);
+        s.panel = true;
+        s.pet_outfit = "sakura".into();
+        s.pet_effect = "sparkle".into();
+        s.pet_roam = false;
+        s.pet_pos = Some([320.5, 512.0]);
+        s.voice = "male_warm".into();
+        s.muted = true;
+
+        let encoded = s.json();
+        let decoded = Settings::of_with_pet_env(&encoded, true);
+        assert_eq!(decoded, s);
+
+        let dir = std::env::temp_dir().join(format!("finny-settings-test-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        s.save(&path);
+        let raw = std::fs::read(&path).expect("settings.json written");
+        let parsed: Value = serde_json::from_slice(&raw).expect("valid json");
+        let loaded = Settings::of_with_pet_env(&parsed, true);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded, s);
+    }
+
+    #[test]
+    fn invalid_pet_fields_fall_back_to_safe_defaults() {
+        let v = json!({
+            "pet_outfit": "unknown_outfit",
+            "pet_effect": "bogus_effect",
+            "voice": "not_a_voice",
+            "pet_pos": [123.0, "bad"],
+            "pet_roam": false,
+            "muted": true
+        });
+        let s = Settings::of_with_pet_env(&v, true);
+        assert_eq!(s.pet_outfit, "ocean");
+        assert_eq!(s.pet_effect, "aura");
+        assert_eq!(s.voice, "female_cute");
+        assert_eq!(s.pet_pos, None);
+        assert!(!s.pet_roam);
+        assert!(s.muted);
+    }
+}
+

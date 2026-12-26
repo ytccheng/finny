@@ -14,6 +14,8 @@ mod playing;
 mod paint;
 mod ask;
 mod panel;
+// [finny hook]
+mod pet_window;
 mod ui;
 
 use crate::action::Action;
@@ -114,6 +116,8 @@ impl Desktop for WinDesktop {
     /// point, NO_POINT too.
     fn near(&self, x: i32, y: i32, reach: i32, budget: Option<Duration>) -> Option<Value> {
         panel::stand_aside();                    // what is under the conversation panel, where the click goes
+        // [finny hook]
+        pet_window::stand_aside();
         let (w, h) = screen::logical();
         let whole = if crate::controls::covers(x as f64, y as f64, reach as f64, w, h) {
             match self.focused() {
@@ -128,6 +132,8 @@ impl Desktop for WinDesktop {
 
     fn element_at(&self, x: i32, y: i32) -> Option<Value> {
         panel::stand_aside();
+        // [finny hook]
+        pet_window::stand_aside();
         self.controls.as_ref().map(|c| c.at(x, y))
     }
 
@@ -160,6 +166,8 @@ impl Desktop for WinDesktop {
 
     fn perform(&self, a: &Action) -> Result<(), Error> {
         panel::stand_aside();                    // the agent's clicks go through the conversation panel
+        // [finny hook]
+        pet_window::stand_aside();
         let at = a.point();
         let here = || at.unwrap_or_else(Input::pointer);
         let hold = keys::combo(&a.string("hold").unwrap_or_default()).0;
