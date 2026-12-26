@@ -1,0 +1,11 @@
+[package]
+name = "kalino-companion"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+description = "Finny companion runtime: voice personas, persistent settings, progress snapshot, and speech router"
+
+[dependencies]
+kalino-base = { path = "../base" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

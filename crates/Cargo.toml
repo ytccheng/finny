@@ -4,7 +4,7 @@
 # reached from the core by path. A test holds the members to the order the crates are layered in.
 [workspace]
 resolver = "2"
-members = ["base", "desktop", "models", "judge", "planner", "engine", "kalino"]
+members = ["base", "desktop", "models", "judge", "planner", "companion", "engine", "kalino"]
 exclude = ["voice", "agent"]
 
 # The release's version, said here once: the core's crates take it (version.workspace = true) and kalino --version

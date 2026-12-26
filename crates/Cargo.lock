@@ -666,6 +666,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kalino-companion"
+version = "0.2.1"
+dependencies = [
+ "kalino-base",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kalino-desktop"
 version = "0.2.1"
 dependencies = [
