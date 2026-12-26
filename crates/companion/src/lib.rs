@@ -76,7 +76,7 @@ impl CompanionRuntime {
         &self,
         f: F,
     ) -> io::Result<CompanionSettings> {
-        let (updated, custom_changed, muted_now) = {
+        let (updated, muted_now) = {
             let mut guard = self.settings.write().unwrap_or_else(|e| e.into_inner());
             let prev_custom = (
                 guard.custom_tts_url.clone(),
@@ -95,11 +95,11 @@ impl CompanionRuntime {
             next.save(&self.settings_path)?;
             let muted_now = !next.tts_enabled;
             *guard = next.clone();
-            (next, prev_custom != next_custom, muted_now)
+            if prev_custom != next_custom {
+                self.tts.reload(&next);
+            }
+            (next, muted_now)
         };
-        if custom_changed {
-            self.tts.reload(&updated);
-        }
         if muted_now {
             self.player.cancel();
         }

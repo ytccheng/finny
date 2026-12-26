@@ -840,6 +840,7 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
     *agent.on_change.lock().unwrap() = Some(Arc::new(move || unsafe {
         let _ = PostMessageW(Some(HWND(tw as *mut _)), WM_REFRESH, WPARAM(0), LPARAM(0));
     }));
+    // [finny hook]
     let (shows, place, pet_init) = {
         let s = u.settings.lock().unwrap();
         let active = s.pet_active();

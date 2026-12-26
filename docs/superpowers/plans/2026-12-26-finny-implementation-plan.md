@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2021 (`cargo`, `rustls`, `tungstenite`, `sha2`, `serde_json`, `tiny-skia`), Win32 API via `windows = "0.101"` (`UpdateLayeredWindow`, `WDA_EXCLUDEFROMCAPTURE`, `waveOut`, SAPI5), `x86_64-pc-windows-gnu` (`mingw-w64`) cross-compilation, GitHub CLI (`gh`).
 
-**Spec:** [2026-12-26-kalino-companion-pet-design.md](file:///home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/ed656d15-f13c-4780-b6f6-06dae28d6349/2026-12-26-kalino-companion-pet-design.md) (branded as **Finny** / `ytccheng/finny` per user confirmation).
+**Spec:** [2026-12-26-finny-design.md](../specs/2026-12-26-finny-design.md) (branded as **Finny** / `ytccheng/finny` per user confirmation).
 
 ## Global Constraints
 

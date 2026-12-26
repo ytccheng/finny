@@ -15,7 +15,7 @@ path = "src/main.rs"
 # [finny hook]
 [[bin]]
 name = "finny"
-path = "src/main.rs"
+path = "src/bin/finny.rs"
 
 [dependencies]
 kalino-base = { path = "../base" }

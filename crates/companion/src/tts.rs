@@ -603,6 +603,14 @@ try {
             .spawn()
             .map_err(|e| format!("failed to launch Windows SAPI5 synthesizer: {e}"))?;
 
+        let stderr_reader = child.stderr.take().map(|mut err_pipe| {
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = err_pipe.read_to_string(&mut buf);
+                buf
+            })
+        });
+
         let deadline = Instant::now() + SAPI_TIMEOUT;
         let status = loop {
             match child.try_wait() {
@@ -611,22 +619,29 @@ try {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
+                        if let Some(handle) = stderr_reader {
+                            let _ = handle.join();
+                        }
                         return Err("Windows SAPI5 synthesis timed out".into());
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(e) => {
                     let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(handle) = stderr_reader {
+                        let _ = handle.join();
+                    }
                     return Err(format!("Windows SAPI5 wait failed: {e}"));
                 }
             }
         };
 
+        let stderr = stderr_reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+
         if !status.success() {
-            let mut stderr = String::new();
-            if let Some(mut err_pipe) = child.stderr.take() {
-                let _ = err_pipe.read_to_string(&mut stderr);
-            }
             return Err(format!(
                 "Windows SAPI5 exited with status {status}: {}",
                 stderr.trim()
@@ -857,6 +872,9 @@ impl TtsBackend for CustomHttpTts {
             let _ = write!(&mut req_head, "Authorization: Bearer {key}\r\n");
         }
         req_head.push_str("\r\n");
+        let mut req_buf = Vec::with_capacity(req_head.len() + body.len());
+        req_buf.extend_from_slice(req_head.as_bytes());
+        req_buf.extend_from_slice(&body);
 
         let tcp = connect_tcp_with_timeout(&parsed.host, parsed.port, self.timeout)?;
         let raw_response = if parsed.https {
@@ -867,16 +885,14 @@ impl TtsBackend for CustomHttpTts {
                 .map_err(|e| format!("TLS init failed: {e}"))?;
             let mut stream = StreamOwned::new(conn, tcp);
             stream
-                .write_all(req_head.as_bytes())
-                .and_then(|()| stream.write_all(&body))
+                .write_all(&req_buf)
                 .and_then(|()| stream.flush())
                 .map_err(|e| format!("custom TTS HTTPS write failed: {e}"))?;
             read_bounded(&mut stream, MAX_HTTP_RESPONSE_BYTES)?
         } else {
             let mut stream = tcp;
             stream
-                .write_all(req_head.as_bytes())
-                .and_then(|()| stream.write_all(&body))
+                .write_all(&req_buf)
                 .and_then(|()| stream.flush())
                 .map_err(|e| format!("custom TTS HTTP write failed: {e}"))?;
             read_bounded(&mut stream, MAX_HTTP_RESPONSE_BYTES)?
@@ -1143,9 +1159,40 @@ mod tests {
         let wav_for_server = wav.clone();
         let server = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().expect("accept client");
-            let mut req = vec![0u8; 4096];
-            let n = sock.read(&mut req).expect("read request");
-            let req_text = String::from_utf8_lossy(&req[..n]).into_owned();
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                if let Some(total) = expected_total {
+                    if req.len() >= total {
+                        break;
+                    }
+                }
+                let n = sock.read(&mut tmp).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&tmp[..n]);
+                if expected_total.is_none() {
+                    if let Some(header_end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&req[..header_end]);
+                        let content_len = headers
+                            .lines()
+                            .skip(1)
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(header_end + 4 + content_len);
+                    }
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req).into_owned();
             assert!(req_text.starts_with("POST /v1/audio/speech HTTP/1.1\r\n"));
             assert!(req_text.contains("Authorization: Bearer test-token\r\n"));
             assert!(req_text.contains("\"response_format\":\"wav\""));

@@ -179,7 +179,8 @@ fn started(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
 fn agent_vars(asked: &Asked) -> Vec<(&'static str, &'static str)> {
     let mut vars = if asked.no_mic { vec![own::TYPED_ONLY] } else { Vec::new() };
     // [finny hook]
-    if !asked.session.hand_stop {
+    let settings = kalino_companion::CompanionSettings::load(&kalino_companion::default_path());
+    if !asked.session.hand_stop && settings.no_hand_stop {
         vars.push(("KALINO_NO_HAND_STOP", "1"));
     }
     vars.push(("KALINO_PET", if asked.session.no_pet { "0" } else { "1" }));

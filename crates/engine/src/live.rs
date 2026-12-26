@@ -3318,7 +3318,10 @@ impl Live {
         }
         if st.status != prev_status {
             c.snapshot.set_status(&st.status);
-            if st.status == "done" && !self.s.companion_said_this_turn.load(Ordering::SeqCst) {
+            if st.status == "done"
+                && !self.s.companion_said_this_turn.load(Ordering::SeqCst)
+                && !self.s.interrupted.load(Ordering::SeqCst)
+            {
                 let ack = c.settings().voice.ack_done();
                 self.s.push_pet(json!({"pet_state": "happy", "pet_text": ack}));
                 c.speak(ack);
@@ -3452,7 +3455,10 @@ impl Live {
                 if let Some(c) = &self.s.companion {
                     let suppress = say.text == tr("Okay, stopped.", &[])
                         && self.s.companion_suppress_stop_say.swap(false, Ordering::SeqCst);
-                    if !suppress && !say.text.trim().is_empty() {
+                    if !suppress
+                        && !self.s.interrupted.load(Ordering::SeqCst)
+                        && !say.text.trim().is_empty()
+                    {
                         self.s.companion_said_this_turn.store(true, Ordering::SeqCst);
                         self.s.push_pet(json!({"pet_text": say.text}));
                         c.speak(&say.text);

@@ -1044,3 +1044,57 @@ fn test_stop_phrase_while_offline_stops_cleanly_without_double_say() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Regression test: quitting via `pet_quit` while a task is active must not synthesize
+/// Core's `"Okay, stopped."` or `ack_done()` during shutdown.
+#[test]
+fn test_pet_quit_does_not_trigger_spurious_tts_on_shutdown() {
+    let dir = temp_dir_for("pet_quit_no_tts");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let desktop = FakeDesktop::new(Some(Arc::clone(&gate)), false);
+    let planner = MockPlanner::new("FEEDBACK|进行中");
+    let (companion, spoken, _spoken_cvar) = make_test_companion(&dir);
+
+    let mut live = Live::new(
+        desktop.clone(),
+        planner,
+        Box::new(Core::new("test", live_core(), None)),
+        &dir.join("trace.jsonl"),
+        Setup {
+            no_hand_stop: true,
+            companion: Some(companion),
+            ..Setup::default()
+        },
+    )
+    .unwrap();
+
+    let shared = live.s.clone();
+    let desk_wait = desktop.clone();
+    let release = Arc::clone(&gate);
+    let quitter = thread::spawn(move || {
+        assert!(desk_wait.wait_execute_started(Duration::from_secs(3)));
+        shared.pet_quit();
+        let (lock, cond) = &*release;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+    });
+
+    let _res = live.run("帮我打开记事本", 5.0, &[], 0.0, None);
+    quitter.join().unwrap();
+
+    // Give the speech worker a brief window in case a spurious speak() had been enqueued.
+    thread::sleep(Duration::from_millis(50));
+    let core_stop_say = kalino_base::lang::tr("Okay, stopped.", &[]);
+    let ack_done = VoicePersona::FemaleCute.ack_done();
+    let spoken_list = spoken.lock().unwrap();
+    assert!(
+        !spoken_list.iter().any(|(t, _)| t == &core_stop_say),
+        "pet_quit must not speak Core's 'Okay, stopped.' during shutdown: {spoken_list:?}"
+    );
+    assert!(
+        !spoken_list.iter().any(|(t, _)| t == ack_done),
+        "pet_quit must not speak ack_done during shutdown: {spoken_list:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

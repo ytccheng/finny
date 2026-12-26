@@ -426,8 +426,6 @@ fn match_effect(lower: &str, bare: &str) -> Option<EffectId> {
         "turn off pet effects",
         "disable pet effect",
         "disable pet effects",
-        "minimal effect",
-        "minimal effects",
     ];
     if contains_any(lower, DISABLE_EN_PET_EFFECT) {
         return Some(EffectId::Minimal);
@@ -579,7 +577,7 @@ fn strip_tag_prefix<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     if !head.eq_ignore_ascii_case(tag) {
         return None;
     }
-    let rest = line.get(tag.len()..)?;
+    let rest = line.get(tag.len()..)?.trim_start();
     rest.strip_prefix('|').or_else(|| rest.strip_prefix('｜'))
 }
 
@@ -762,8 +760,13 @@ mod tests {
             match_local_command("minimal effect"),
             Some(LocalCommand::SetEffect(EffectId::Minimal))
         );
+        assert_eq!(
+            match_local_command("minimal effects"),
+            Some(LocalCommand::SetEffect(EffectId::Minimal))
+        );
 
         // Normal desktop requests and mid-task feedback must NOT be hijacked as local commands
+        assert_eq!(match_local_command("minimal effective dose"), None);
         assert_eq!(match_local_command("帮我打开浏览器查一下今天天气"), None);
         assert_eq!(match_local_command("把表格里的字体改成黑色"), None);
         assert_eq!(match_local_command("check my commute time"), None);
@@ -798,6 +801,11 @@ mod tests {
         );
 
         assert_eq!(
+            parse_side_reply("FEEDBACK | 正在处理第二步啦", persona, &snap, "现在到哪一步了？"),
+            SideRoute::Feedback("正在处理第二步啦".into())
+        );
+
+        assert_eq!(
             parse_side_reply("```\nFEEDBACK｜正在核对汇总哦！\n```", persona, &snap, "进度呢"),
             SideRoute::Feedback("正在核对汇总哦！".into())
         );
@@ -811,7 +819,19 @@ mod tests {
         );
 
         assert_eq!(
+            parse_side_reply("MODIFY ｜ 收到，马上改", persona, &snap, "改发李四"),
+            SideRoute::Modify {
+                ack: "收到，马上改".into(),
+                text: "改发李四".into(),
+            }
+        );
+
+        assert_eq!(
             parse_side_reply("IGNORE|", persona, &snap, "嗯哼"),
+            SideRoute::Ignore
+        );
+        assert_eq!(
+            parse_side_reply("IGNORE |", persona, &snap, "嗯哼"),
             SideRoute::Ignore
         );
 
