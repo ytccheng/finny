@@ -26,6 +26,7 @@ mod canvas;
 mod chat;
 #[cfg(any(windows, test))]
 mod named;
+mod pet;
 #[cfg(windows)]
 mod win;
 

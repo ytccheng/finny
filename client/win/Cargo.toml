@@ -7,6 +7,10 @@ description = "The Windows hands and eyes of the Kalino core: a small HTTP serve
 [dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
 kalino-agent-core = { path = "../../crates/agent" }
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+png = "0.18"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"

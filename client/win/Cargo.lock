@@ -236,7 +236,9 @@ name = "kalino-agent"
 version = "0.0.0"
 dependencies = [
  "kalino-agent-core",
+ "png",
  "serde_json",
+ "tiny-skia",
  "windows",
 ]
 
