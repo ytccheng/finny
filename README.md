@@ -1,125 +1,68 @@
-<p align="center">
-  <img alt="Kalino: computer use at the speed of speech, with full-duplex voice" src=".github/assets/banner.svg" width="100%">
-</p>
+# Finny（小鳍）— Windows Q 版蓝鲸女仆悬浮桌宠与实时语音执行助手
 
-<p align="center"><b>English</b> · <a href=".github/assets/README_zh.md">简体中文</a></p>
+> **Finny（小鳍）** 是基于开源项目 [`anycua/kalino`](https://github.com/anycua/kalino)（Apache-2.0）深度进化的 Windows 桌面陪伴式语音执行助手。在保留 Kalino 极速本地语音识别、全双工回声消除与跨应用桌面操控能力的同时，打造了**边执行边语音对话不打断**、**6 种男女风格语音**、**显式停止防误触**与**能跑能跳、可换装、可切特效的 Q 版鲸鱼女仆悬浮桌宠**。
 
-<p align="center">
-  <a href="https://pypi.org/project/kalino/"><img alt="PyPI" src="https://img.shields.io/pypi/v/kalino?style=flat-square&logo=pypi&logoColor=white&color=3E7BFA"></a>
-  <a href="https://heykalino.com"><img alt="Website" src="https://img.shields.io/badge/Website-heykalino.com-47BDB2?style=flat-square&logo=googlechrome&logoColor=white"></a>
-  <a href="https://heykalino.com/docs/"><img alt="Docs" src="https://img.shields.io/badge/Docs-latest-209D93?style=flat-square&logo=astro&logoColor=white"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache_2.0-E5484D?style=flat-square&logo=apache&logoColor=white"></a>
-  <br>
-  <a href="#quick-start"><img alt="macOS" src="https://img.shields.io/badge/macOS-15%2B-7C5CFF?style=flat-square&logo=apple&logoColor=white"></a>
-  <a href="#quick-start"><img alt="Linux" src="https://img.shields.io/badge/Linux-X11-FCC624?style=flat-square&logo=linux&logoColor=black"></a>
-  <a href="#quick-start"><img alt="Windows" src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square&logo=data:image%2Fsvg%2Bxml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAyNCAyNCc%2BPHBhdGggZmlsbD0nd2hpdGUnIGQ9J00wIDBoMTEuM3YxMS4zSDB6TTEyLjcgMEgyNHYxMS4zSDEyLjd6TTAgMTIuN2gxMS4zVjI0SDB6TTEyLjcgMTIuN0gyNFYyNEgxMi43eicvPjwvc3ZnPg%3D%3D"></a>
-  <a href="#models"><img alt="ChatGPT" src="https://img.shields.io/badge/ChatGPT-plan-10A37F?style=flat-square&logo=data:image%2Fsvg%2Bxml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAyNCAyNCc%2BPHBhdGggZmlsbD0nd2hpdGUnIGQ9J00xMiAyQzYuNSAyIDIgNS45IDIgMTAuN2MwIDIuNiAxLjMgNC45IDMuNCA2LjVMNC42IDIybDUtMi42Yy44LjIgMS42LjMgMi40LjMgNS41IDAgMTAtMy45IDEwLTguN1MxNy41IDIgMTIgMnonLz48L3N2Zz4%3D"></a>
-  <a href="#models"><img alt="Claude" src="https://img.shields.io/badge/Claude-API-D97757?style=flat-square&logo=claude&logoColor=white"></a>
-  <a href="#models"><img alt="DeepSeek" src="https://img.shields.io/badge/DeepSeek-API-4D6BFE?style=flat-square&logo=deepseek&logoColor=white"></a>
-  <a href="#models"><img alt="Qwen" src="https://img.shields.io/badge/Qwen4-local-615CED?style=flat-square&logo=qwen&logoColor=white"></a>
-</p>
+## 核心亮点
 
-<p align="center"><a href="#-news">News</a> · <a href="#quick-start">Quick start</a> · <a href="#use-cases">Use cases</a> · <a href="#models">Models</a> · <a href="#options">Options</a></p>
+- **边后台执行、边实时语音反馈（双通道不中断）**：执行任务时你可以随时开口问“进行到哪一步了？”或闲聊，Finny 会立刻用语音告诉你当前进度，同时后台动作持续推进、绝不打断；只有明确提出修改任务需求时才会平滑调整。
+- **6 种人设语音（3 女 3 男 × 可爱 / 冷淡 / 热情）**：
+  - 女声：`female_cute`（软萌可爱）/ `female_cool`（清冷御姐）/ `female_warm`（元气热情）
+  - 男声：`male_cute`（阳光少年）/ `male_cool`（高冷沉稳）/ `male_warm`（热情开朗）
+  - 内置 **Edge Neural TTS** 神经语音 + **Windows SAPI5** 离线自动兜底，结合原生 WASAPI 回声消除与毫秒级插话打断（barge-in）。
+- **只认语音停止与主动按钮，动键鼠不再误停**：关闭鼠标移动/点击/滚动与 Esc 自动暂停；只有在你说出停止词（“停止 / 停下 / 别动 / stop / wait”）或点击桌宠「⏹ 停止 / ✕ 关闭」按钮时才会停止。
+- **二头身超萌 Q 版鲸鱼女仆悬浮桌宠（原生 Win32 分层透明窗）**：
+  - **能跑能跳可拖拽**：沿任务栏上方自主奔跑巡逻、随语音弹跳、任务完成开心二段跳、点击互动、任意拖拽，可一键切换「自由跑动 / 原地待机」。
+  - **6 套颜色装扮一键换装**：深海蓝鲸（`ocean`）、樱花粉甜心（`sakura`）、薄荷海盐（`mint`）、星空薰衣草（`lavender`）、奶油布丁金（`honey`）、暗夜哥特黑（`noir`）。
+  - **5 套动态视觉特效**：声波光环（`aura`）、星光拖尾（`sparkle`）、赛博脉冲（`cyber`）、元气冲刺（`flame`）、极简纯净（`minimal`）。
+  - **清爽桌宠模式 & 截图隐身**：默认隐藏原版右侧大聊天面板与上下重复字幕条（可随时从桌宠/托盘一键展开），原生 `WDA_EXCLUDEFROMCAPTURE` 对 AI 截图完全隐身、执行点击时自动鼠标穿透。
+- **低侵入模块化架构，轻松同步上游更新**：95%+ 自定义代码位于独立模块（`crates/companion` 与 `client/win/src/pet*`），详见 [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md)。
 
-<p align="center">
-  <img alt="Kalino: one core, any desktop, any model" src=".github/assets/poster.svg" width="100%">
-</p>
+## Windows 快速使用
 
-[Kalino](https://heykalino.com/docs/) is the open-source Skydive: a voice agent for your computer. Say what you want, and it clicks, types and opens things while you watch. It answers in 1.5 s, keeps listening while it works, and can run self-hosted and private.
+### 1. 构建 Windows 可执行文件
 
-## 🔥 News
-
-- 🎉 **2026-12-25** We released [Kalino 0.2.1](https://github.com/anycua/kalino/releases/tag/v0.2.1). It's faster, more accurate, and can run longer sequences of steps in one go.
-- 🎬 **2026-12-25** We uploaded a demo video to YouTube, 👉 [see Kalino in action](https://www.youtube.com/watch?v=VuxPY-w-cfQ).
-- 🎉 **2026-12-23** We released [Kalino 0.2.0](https://github.com/anycua/kalino/releases/tag/v0.2.0), rebuilt in Rust, with Windows support.
-- 🎉 **2026-12-21** We released Kalino 0.1.0 on [PyPI](https://pypi.org/project/kalino/) for macOS and Linux, with your ChatGPT plan, an API key or your own server.
-- 🌐 **2026-12-21** We opened [heykalino.com](https://heykalino.com), with the [docs](https://heykalino.com/docs/).
-
-## Quick start
-
-Kalino runs on Linux (x86_64 and arm64, in an X11 session), on macOS 15+ with Apple silicon, and on Windows (x64). It is one compiled program, with its desktop agent and its speech recognition beside it.
-
-Install it with [uv](https://docs.astral.sh/uv/) and start it:
+在 Linux / WSL 环境下安装 `gcc-mingw-w64-x86-64` 与 Rust `x86_64-pc-windows-gnu` 目标后，一键构建：
 
 ```bash
-uv tool install kalino
-kalino
+bash scripts/build-windows.sh
 ```
 
-Without uv, one line installs it, and then you run `kalino`. On Linux or macOS:
+产物输出至 `dist/finny-windows-x64/`，包含：
+- `finny.exe`（主程序，带语音识别、双通道反馈与 TTS）
+- `kalino-agent.exe`（Windows 桌宠悬浮窗、桌面操作与音频采集代理）
 
-```bash
-curl -LsSf https://heykalino.com/install.sh | sh
-kalino
-```
+### 2. 启动 Finny
 
-If the terminal cannot find `kalino`, open a new one and run it there.
-
-On Windows, in PowerShell or cmd:
+将 `finny.exe` 与 `kalino-agent.exe` 放在同一文件夹下（例如 `%LOCALAPPDATA%\Finny\`），在 PowerShell 中运行：
 
 ```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://heykalino.com/install.ps1 | iex"
+# 首次登录模型（支持 ChatGPT / DeepSeek / Claude / Gemini / 本地 Ollama 等）
+.\finny.exe login
+
+# 直接启动 Finny（默认开启 Q 版桌宠 + 实时语音反馈 + 禁用键鼠自动停止）
+.\finny.exe --lang zh
 ```
 
-Then, in a new terminal:
+### 常用启动参数
 
-```powershell
-kalino
-```
-
-The first start asks which model to use: your ChatGPT plan, an API key or your own server. It also downloads the voice models (about 1 GB, once), and on a Mac it waits while you grant your terminal four permissions: Screen Recording, Accessibility, Input Monitoring and Microphone. Then just speak. On a Mac, tap Right Command to stop listening, twice to listen again.
-
-Your API keys and your ChatGPT sign-in are kept in two files in Kalino's settings folder, `keys.json` and `chatgpt.json` in `~/.config/kalino` (on Windows `%USERPROFILE%\.config\kalino`), and only you can read them.
-
-To switch how you sign in, or to log out:
-
-```bash
-kalino login
-kalino logout
-```
-
-## Use cases
-
-<p align="center">
-  <img alt="Four use cases: the files on the desktop filed by month, three receipts entered in a spreadsheet and summed, coffee beans bought after it asks before paying, and Dark Mode turned on" src=".github/assets/stories.svg" width="100%">
-</p>
-
-Kalino works in your apps as you would, by clicking and typing. Change the request halfway and it re-plans at once. Say "wait" and it stops. It asks before it sends, deletes or pays.
-
-## Models
-
-<p align="center">
-  <img alt="Response times: Qwen4-35B-A3B self-hosted 1.5 s from last word to action, 1.5 s a model call; deepseek-flash 2.4 s, 1.6 s; gpt-6.1-terra 3.8 s, 3.6 s; gpt-6.3-astra 3.9 s, 2.9 s; gpt-6.2-sol 4.8 s, 3.6 s" src=".github/assets/models.svg" width="100%">
-</p>
-
-On your own GPU, Qwen4-35B-A3B acts 1.5 s after your last word. Through APIs, deepseek-flash takes 2.4 s. Claude, Gemini and other APIs, your own GPU and every setting: [heykalino.com/docs](https://heykalino.com/docs/).
-
-<p align="center">
-  <img alt="You ask Kalino to book Lisa for Tuesday at 3 and email her, then say wait, make it Wednesday; it works while you speak, stops at once, answers, moves the meeting, writes the mail, asks before sending it and says when it is done" src=".github/assets/duplex.svg" width="100%">
-</p>
-<p align="center"><em>Kalino listens while it works, so you can change your mind halfway.</em></p>
-
-<p align="center">
-  <img alt="Self-hosted: you speak, your computer turns the speech into words, the model on your own server sends back actions, and nothing is uploaded to the cloud" src=".github/assets/private.svg" width="100%">
-</p>
-
-Speech is always recognized on your computer, whichever model you use, so your voice never leaves it. When you also run the model yourself, on your own GPU or server, the screenshots and your words stay with you too; through an API, they go to that provider. A record of each session stays on your computer for 14 days, in `~/.local/share/kalino/runs`.
-
-## Options
-
-| Option | What it does |
+| 参数 | 说明 |
 |---|---|
-| `kalino "open the calculator"` | starts with a request you type; with `--no-mic`, does just that and quits |
-| `kalino login chatgpt` | signs in with your ChatGPT plan in the browser |
-| `kalino login deepseek --cap 5` | an API with your key (claude, deepseek, gemini or openai), spending at most 5 USD in all |
-| `kalino --server http://127.0.0.1:8000/v1` | this time, your own model server, any OpenAI-compatible endpoint such as vLLM (`kalino login server` keeps one) |
-| `kalino --lang zh` | speaks Chinese from now on (`en` for English) |
-| `kalino --dangerously-skip-approvals send` | sends without asking first; also delete, pay or all |
+| `--voice <id>` | 启动音色：`female_cute` / `female_cool` / `female_warm` / `male_cute` / `male_cool` / `male_warm` |
+| `--outfit <id>` | 启动装扮：`ocean` / `sakura` / `mint` / `lavender` / `honey` / `noir` |
+| `--effect <id>` | 启动特效：`aura` / `sparkle` / `cyber` / `flame` / `minimal` |
+| `--no-tts` | 关闭语音播报（仅保留文字气泡） |
+| `--no-pet` | 关闭桌宠，退回原版右侧聊天面板界面 |
+| `--hand-stop` | 恢复原版“动鼠标/按键即自动暂停”行为 |
 
-## Friendly Links
+### 语音快捷口令
 
-- [LINUX DO](https://linux.do)
+随时说出以下口令即可零延迟生效（执行任务期间也不会打断后台动作）：
+- 停止任务：“停止”、“停下”、“别动”、“暂停”
+- 切换音色：“换可爱女声”、“换冷淡男声”、“换热情女声”等
+- 切换装扮：“换樱花粉装扮”、“换薄荷装扮”、“换星空紫装扮”、“换奶油金装扮”、“换暗夜黑装扮”、“换深海蓝装扮”
+- 切换特效：“换星光特效”、“换赛博特效”、“换火焰特效”、“换光环特效”、“换极简特效”
+- 桌宠动作：“原地待机”、“自由跑动”、“静音”、“开启语音”
 
-## License
+## 开源致谢与协议
 
-Apache-2.0
+Finny 基于 [`anycua/kalino`](https://github.com/anycua/kalino) 进行二次开发，遵循相同的 **Apache-2.0** 开源协议。感谢 Kalino 团队打造的优秀本地语音与计算机操作核心！
