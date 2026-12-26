@@ -428,7 +428,7 @@ impl TtsBackend for EdgeTts {
         ws.send(Message::Text(ssml_msg.into()))
             .map_err(|e| format!("Edge TTS send ssml failed: {e}"))?;
 
-        let mut raw_audio = Vec::new();
+        let mut acc = EdgeAudioAccumulator::new(MAX_HTTP_RESPONSE_BYTES);
         let overall_deadline = Instant::now() + self.timeout.saturating_mul(6);
 
         loop {
@@ -437,21 +437,10 @@ impl TtsBackend for EdgeTts {
             }
             match ws.read() {
                 Ok(Message::Binary(bin)) => {
-                    if bin.len() < 2 {
-                        continue;
-                    }
-                    let header_len = u16::from_be_bytes([bin[0], bin[1]]) as usize;
-                    let audio_start = 2usize.saturating_add(header_len);
-                    if audio_start > bin.len() {
-                        continue;
-                    }
-                    let header = &bin[2..audio_start];
-                    if header_contains_audio_path(header) {
-                        raw_audio.extend_from_slice(&bin[audio_start..]);
-                    }
+                    acc.push_binary(&bin)?;
                 }
                 Ok(Message::Text(txt)) => {
-                    if txt.contains("Path:turn.end") {
+                    if acc.push_text(&txt) {
                         break;
                     }
                 }
@@ -470,12 +459,58 @@ impl TtsBackend for EdgeTts {
         }
 
         let _ = ws.close(None);
-        if raw_audio.is_empty() {
+        acc.finish()
+    }
+}
+
+struct EdgeAudioAccumulator {
+    raw_audio: Vec<u8>,
+    max_bytes: usize,
+    turn_ended: bool,
+}
+
+impl EdgeAudioAccumulator {
+    fn new(max_bytes: usize) -> Self {
+        Self { raw_audio: Vec::new(), max_bytes, turn_ended: false }
+    }
+
+    fn push_binary(&mut self, bin: &[u8]) -> Result<(), String> {
+        if bin.len() < 2 {
+            return Ok(());
+        }
+        let header_len = u16::from_be_bytes([bin[0], bin[1]]) as usize;
+        let audio_start = 2usize.saturating_add(header_len);
+        if audio_start > bin.len() {
+            return Ok(());
+        }
+        let header = &bin[2..audio_start];
+        if header_contains_audio_path(header) {
+            let chunk = &bin[audio_start..];
+            if self.raw_audio.len().saturating_add(chunk.len()) > self.max_bytes {
+                return Err("Edge TTS audio stream exceeded maximum allowed size".into());
+            }
+            self.raw_audio.extend_from_slice(chunk);
+        }
+        Ok(())
+    }
+
+    fn push_text(&mut self, txt: &str) -> bool {
+        if txt.contains("Path:turn.end") {
+            self.turn_ended = true;
+            return true;
+        }
+        false
+    }
+
+    fn finish(mut self) -> Result<AudioClip, String> {
+        if !self.turn_ended {
+            return Err("Edge TTS stream closed before turn.end".into());
+        }
+        if self.raw_audio.is_empty() {
             return Err("Edge TTS returned no audio data".into());
         }
-
-        normalize_streaming_wav(&mut raw_audio);
-        parse_wav_pcm(&raw_audio)
+        normalize_streaming_wav(&mut self.raw_audio);
+        parse_wav_pcm(&self.raw_audio)
     }
 }
 
@@ -765,11 +800,20 @@ fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>, String> {
         if chunk_len == 0 {
             break;
         }
-        if body.len() < chunk_len + 2 {
+        let Some(end) = chunk_len.checked_add(2) else {
+            return Err("HTTP chunk size overflow".into());
+        };
+        if body.len() < end {
             return Err("truncated HTTP chunk body".into());
         }
+        if &body[chunk_len..end] != b"\r\n" {
+            return Err("malformed HTTP chunk terminator: expected CRLF".into());
+        }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_RESPONSE_BYTES {
+            return Err("chunked HTTP response exceeded maximum allowed size".into());
+        }
         out.extend_from_slice(&body[..chunk_len]);
-        body = &body[chunk_len + 2..];
+        body = &body[end..];
     }
     Ok(out)
 }
@@ -1132,5 +1176,60 @@ mod tests {
         assert_eq!(clip.channels, 1);
         assert_eq!(clip.pcm_i16, expected_samples);
         server.join().unwrap();
+    }
+
+    fn build_edge_binary_frame(header: &str, payload: &[u8]) -> Vec<u8> {
+        let header_bytes = header.as_bytes();
+        let mut frame = Vec::with_capacity(2 + header_bytes.len() + payload.len());
+        frame.extend_from_slice(&(header_bytes.len() as u16).to_be_bytes());
+        frame.extend_from_slice(header_bytes);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn test_decode_chunked_body_rejects_overflow_and_bad_terminator() {
+        // Overflowing chunk sizes must return Err cleanly without panicking.
+        let overflow_max = b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n";
+        assert!(decode_chunked_body(overflow_max).is_err());
+
+        let overflow_max_minus_1 = b"fffffffffffffffe\r\nabc\r\n0\r\n\r\n";
+        assert!(decode_chunked_body(overflow_max_minus_1).is_err());
+
+        // Non-CRLF chunk terminator must be rejected.
+        let bad_term = b"3\r\nabcXX0\r\n\r\n";
+        assert!(decode_chunked_body(bad_term).is_err());
+
+        // Valid multi-chunk payload decodes cleanly.
+        let valid = b"4\r\nRIFF\r\n4\r\nWAVE\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(valid).unwrap(), b"RIFFWAVE");
+    }
+
+    #[test]
+    fn test_edge_stream_rejects_premature_close_before_turn_end() {
+        let samples = vec![10i16, -20, 30, -40];
+        let wav = build_test_wav(24_000, 1, &samples, false);
+        let frame = build_edge_binary_frame("X-RequestId:abc\r\nPath:audio\r\n", &wav);
+
+        // Premature disconnect without Path:turn.end must fail so FallbackTts triggers SAPI5.
+        let mut premature = EdgeAudioAccumulator::new(MAX_HTTP_RESPONSE_BYTES);
+        premature.push_binary(&frame).unwrap();
+        let err = premature.finish().expect_err("premature close must error");
+        assert!(err.contains("turn.end"), "unexpected error: {err}");
+
+        // Complete stream with Path:turn.end succeeds.
+        let mut complete = EdgeAudioAccumulator::new(MAX_HTTP_RESPONSE_BYTES);
+        complete.push_binary(&frame).unwrap();
+        assert!(complete.push_text("X-RequestId:abc\r\nPath:turn.end\r\n\r\n"));
+        let clip = complete.finish().expect("complete stream should decode");
+        assert_eq!(clip.pcm_i16, samples);
+    }
+
+    #[test]
+    fn test_edge_stream_rejects_oversized_audio() {
+        let mut acc = EdgeAudioAccumulator::new(64);
+        let big_frame = build_edge_binary_frame("Path:audio\r\n", &[0u8; 100]);
+        let err = acc.push_binary(&big_frame).expect_err("oversized stream must fail");
+        assert!(err.contains("maximum allowed size"), "unexpected error: {err}");
     }
 }
