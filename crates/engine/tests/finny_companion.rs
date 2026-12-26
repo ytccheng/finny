@@ -656,3 +656,391 @@ fn test_local_commands_modify_and_verbatim_say() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    pred()
+}
+
+fn click_decision(label: &str) -> Decision {
+    let mut args = kalino_base::protocol::Json::new();
+    args.insert("x".into(), json!(120));
+    args.insert("y".into(), json!(120));
+    args.insert("button".into(), json!("left"));
+    args.insert("count".into(), json!(1));
+    Decision {
+        kind: "act".into(),
+        step: Some(Step {
+            kind: "click".into(),
+            args,
+            label: label.into(),
+            ..Step::default()
+        }),
+        ..Decision::default()
+    }
+}
+
+/// Regression test (Critical #1a):
+/// Under default voice config (`commit = "partial"`), an idle utterance whose first partial
+/// does not match a local command (`"请帮我换个"`) enters `Core::spoken` (`speaking = true`,
+/// speculative `"working"`). When its final matches a local command (`"请帮我换个冷淡男声"`),
+/// `Live::intercept_speech` must close the open `Core` utterance so `core.speaking == false`
+/// and status returns to `"listening"`, and a subsequent real spoken task executes normally.
+#[test]
+fn test_idle_incremental_partial_then_local_command_final_cleans_core_utterance() {
+    let dir = temp_dir_for("idle_partial_local_cmd");
+    let desktop = FakeDesktop::new(None, false);
+    let planner = MockPlanner::new("FEEDBACK|进行中");
+    let (companion, _, _) = make_test_companion(&dir);
+
+    let cfg = CoreConfig {
+        session: true,
+        ..live_voice_core()
+    };
+    let mut live = Live::new(
+        desktop.clone(),
+        planner,
+        Box::new(Core::new("test", cfg, None)),
+        &dir.join("trace.jsonl"),
+        Setup {
+            no_hand_stop: true,
+            companion: Some(companion.clone()),
+            ..Setup::default()
+        },
+    )
+    .unwrap();
+
+    let shared = live.s.clone();
+    let comp_ref = companion.clone();
+    let post_cmd_clean = Arc::new(AtomicBool::new(false));
+    let pcc = Arc::clone(&post_cmd_clean);
+
+    let listen: kalino_engine::live::Listen = Box::new(move |begin| {
+        // Wait for live loop to be listening
+        assert!(wait_until(Duration::from_secs(2), || shared.status() == "listening"));
+
+        // Utterance 1: non-matching partial leaks into Core (`speaking = true`), then final matches SetVoice
+        let mut u1 = begin();
+        (u1.heard)("请帮我换个", false, false);
+        assert!(
+            wait_until(Duration::from_secs(2), || shared.core_state().speaking),
+            "expected partial to reach Core and set core.speaking=true"
+        );
+        (u1.heard)("请帮我换个冷淡男声", true, false);
+        (u1.done)(Default::default());
+
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                comp_ref.settings().voice == VoicePersona::MaleCool
+                    && !shared.core_state().speaking
+                    && shared.status() == "listening"
+            }),
+            "expected voice switch + clean Core state (speaking={}, status={})",
+            shared.core_state().speaking,
+            shared.status()
+        );
+        pcc.store(true, Ordering::SeqCst);
+
+        // Utterance 2: subsequent real spoken task must execute cleanly to done
+        let mut u2 = begin();
+        (u2.heard)("帮我打开计算器", false, false);
+        thread::sleep(Duration::from_millis(20));
+        (u2.heard)("帮我打开计算器", true, false);
+        (u2.done)(Default::default());
+
+        assert!(
+            wait_until(Duration::from_secs(3), || shared.status() == "done"),
+            "subsequent spoken task did not complete, status={}",
+            shared.status()
+        );
+        Ok(())
+    });
+
+    let res = live.run("", 5.0, &[], 0.0, Some(listen));
+
+    assert!(post_cmd_clean.load(Ordering::SeqCst));
+    assert_eq!(companion.settings().voice, VoicePersona::MaleCool);
+    assert_eq!(res.status, "done");
+    assert_eq!(desktop.execute_count.load(Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test (Critical #1b):
+/// If partial 1 (`"打开"`) reaches `Core` (`core.speaking = true`) and partial 2 (`"打开，算了，停止"`)
+/// triggers `LocalCommand::Stop`, `Core::stop()` sets `self.void = true`. When the final arrives and
+/// is intercepted, `Live` must deliver a synthetic empty final so `core.void` and `core.speaking`
+/// clear, allowing the next real spoken utterance to execute normally instead of being dropped.
+#[test]
+fn test_mid_utterance_stop_clears_core_void_so_next_utterance_runs() {
+    let dir = temp_dir_for("mid_utterance_stop_void");
+    let desktop = FakeDesktop::new(None, false);
+    let planner = MockPlanner::new("FEEDBACK|进行中");
+    let (companion, _, _) = make_test_companion(&dir);
+
+    let cfg = CoreConfig {
+        session: true,
+        ..live_voice_core()
+    };
+    let mut live = Live::new(
+        desktop.clone(),
+        planner,
+        Box::new(Core::new("test", cfg, None)),
+        &dir.join("trace.jsonl"),
+        Setup {
+            no_hand_stop: true,
+            companion: Some(companion.clone()),
+            ..Setup::default()
+        },
+    )
+    .unwrap();
+
+    let shared = live.s.clone();
+
+    let listen: kalino_engine::live::Listen = Box::new(move |begin| {
+        assert!(wait_until(Duration::from_secs(2), || shared.status() == "listening"));
+
+        // Utterance 1: partial 1 reaches Core (speaking=true, status=working), partial 2 stops mid-utterance
+        let mut u1 = begin();
+        (u1.heard)("打开", false, false);
+        assert!(
+            wait_until(Duration::from_secs(2), || shared.core_state().speaking),
+            "expected partial 1 to set core.speaking=true"
+        );
+        (u1.heard)("打开，算了，停止", false, false);
+        assert!(
+            wait_until(Duration::from_secs(2), || shared.status() == "stopped"),
+            "expected mid-utterance stop to transition Core to stopped, got {}",
+            shared.status()
+        );
+        // Final of the stopped utterance must clear core.void & core.speaking
+        (u1.heard)("打开，算了，停止", true, false);
+        (u1.done)(Default::default());
+
+        assert!(
+            wait_until(Duration::from_secs(2), || !shared.core_state().speaking),
+            "expected synthetic empty final to clear core.speaking"
+        );
+
+        // Utterance 2: next real spoken task MUST NOT be swallowed by a dangling core.void
+        let mut u2 = begin();
+        (u2.heard)("帮我打开计算器", false, false);
+        thread::sleep(Duration::from_millis(20));
+        (u2.heard)("帮我打开计算器", true, false);
+        (u2.done)(Default::default());
+
+        assert!(
+            wait_until(Duration::from_secs(3), || shared.status() == "done"),
+            "next spoken task was dropped or stuck (status={})",
+            shared.status()
+        );
+        Ok(())
+    });
+
+    let res = live.run("", 5.0, &[], 0.0, Some(listen));
+
+    assert_eq!(res.status, "done");
+    assert_eq!(desktop.execute_count.load(Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct ChoosingPlanner {
+    plan_count: AtomicUsize,
+}
+
+impl Planner for ChoosingPlanner {
+    fn plan(&self, _req: &Plan) -> Result<Decision, Failed> {
+        match self.plan_count.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(click_decision("第一步打开表格")),
+            1 => Ok(Decision {
+                kind: "choose".into(),
+                text: "请选择要导出的文件".into(),
+                candidates: vec!["报表A".into(), "报表B".into()],
+                ..Decision::default()
+            }),
+            2 => Ok(click_decision("第二步导出报表A")),
+            _ => Ok(Decision {
+                kind: "done".into(),
+                text: String::new(),
+                ..Decision::default()
+            }),
+        }
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        Vec::new()
+    }
+}
+
+/// Regression test (Important #1):
+/// Moving `working -> choosing -> working` must NOT wipe `ProgressSnapshot` (`steps_done` / `recent_steps`)
+/// and must NOT re-speak `ack_start()`; also same-tick `Effect::Dispatch` must keep its `current_step`,
+/// and `ack_done()` must still speak when the task completes without a final `Effect::Say`.
+#[test]
+fn test_choosing_preserves_progress_snapshot_and_single_ack_start() {
+    let dir = temp_dir_for("choosing_preserves_snapshot");
+    let desktop = FakeDesktop::new(None, false);
+    let planner = Arc::new(ChoosingPlanner {
+        plan_count: AtomicUsize::new(0),
+    });
+    let (companion, spoken, spoken_cvar) = make_test_companion(&dir);
+
+    let cfg = CoreConfig {
+        session: true,
+        ..live_voice_core()
+    };
+    let mut live = Live::new(
+        desktop.clone(),
+        planner,
+        Box::new(Core::new("test", cfg, None)),
+        &dir.join("trace.jsonl"),
+        Setup {
+            no_hand_stop: true,
+            companion: Some(companion.clone()),
+            ..Setup::default()
+        },
+    )
+    .unwrap();
+
+    let shared = live.s.clone();
+    let comp_ref = companion.clone();
+    let steps_at_choosing = Arc::new(AtomicUsize::new(0));
+    let sac = Arc::clone(&steps_at_choosing);
+
+    let listen: kalino_engine::live::Listen = Box::new(move |begin| {
+        assert!(
+            wait_until(Duration::from_secs(3), || shared.status() == "choosing"),
+            "expected Core to enter choosing, got {}",
+            shared.status()
+        );
+        sac.store(comp_ref.snapshot.read().steps_done, Ordering::SeqCst);
+
+        // User answers the choice prompt by voice
+        let mut u = begin();
+        (u.heard)("选第一个报表A", true, false);
+        (u.done)(Default::default());
+
+        assert!(
+            wait_until(Duration::from_secs(3), || shared.status() == "done"),
+            "expected task to complete after choice, got {}",
+            shared.status()
+        );
+        Ok(())
+    });
+
+    let res = live.run("帮我导出报表", 5.0, &[], 0.0, Some(listen));
+
+    assert_eq!(res.status, "done");
+    assert_eq!(steps_at_choosing.load(Ordering::SeqCst), 1);
+    let final_snap = companion.snapshot.read();
+    assert_eq!(
+        final_snap.steps_done, 2,
+        "steps_done must accumulate across working -> choosing -> working (not reset to 0)"
+    );
+    assert_eq!(
+        final_snap.recent_steps.len(),
+        2,
+        "recent_steps must retain pre-choosing step: {:?}",
+        final_snap.recent_steps
+    );
+    assert_eq!(final_snap.current_step, "第二步导出报表A");
+
+    let ack_start = VoicePersona::FemaleCute.ack_start();
+    let ack_done = VoicePersona::FemaleCute.ack_done();
+    assert!(wait_for_spoken(&spoken, &spoken_cvar, ack_done, Duration::from_secs(2)));
+    let spoken_list = spoken.lock().unwrap();
+    let start_count = spoken_list.iter().filter(|(t, _)| t == ack_start).count();
+    assert_eq!(
+        start_count, 1,
+        "ack_start must be spoken exactly once across choosing, got {spoken_list:?}"
+    );
+    assert!(
+        spoken_list.iter().any(|(t, _)| t == "请选择要导出的文件"),
+        "choosing prompt must be spoken verbatim: {spoken_list:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct OfflinePlanner;
+
+impl Planner for OfflinePlanner {
+    fn plan(&self, _req: &Plan) -> Result<Decision, Failed> {
+        Err(Failed::CutOff)
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        Vec::new()
+    }
+}
+
+/// Regression test (Important #2):
+/// When `Core` is in `"offline"` backoff, `LocalCommand::Stop` (`"停止"`) must treat it as
+/// `under_way()`, stop cleanly to `"stopped"`, speak `ack_stopped()` once, and suppress Core's
+/// duplicate `"Okay, stopped."` TTS.
+#[test]
+fn test_stop_phrase_while_offline_stops_cleanly_without_double_say() {
+    let dir = temp_dir_for("offline_stop");
+    let desktop = FakeDesktop::new(None, false);
+    let planner = Arc::new(OfflinePlanner);
+    let (companion, spoken, spoken_cvar) = make_test_companion(&dir);
+
+    let cfg = CoreConfig {
+        session: true,
+        backoff: vec![5.0.into()],
+        ..live_voice_core()
+    };
+    let mut live = Live::new(
+        desktop,
+        planner,
+        Box::new(Core::new("test", cfg, None)),
+        &dir.join("trace.jsonl"),
+        Setup {
+            no_hand_stop: true,
+            companion: Some(companion),
+            ..Setup::default()
+        },
+    )
+    .unwrap();
+
+    let shared = live.s.clone();
+
+    let listen: kalino_engine::live::Listen = Box::new(move |begin| {
+        assert!(
+            wait_until(Duration::from_secs(3), || shared.status() == "offline"),
+            "expected Core to enter offline after CutOff, got {}",
+            shared.status()
+        );
+
+        let mut u = begin();
+        (u.heard)("停止", false, false);
+        assert!(
+            wait_until(Duration::from_secs(2), || shared.status() == "stopped"),
+            "expected '停止' to stop Core from offline state, got {}",
+            shared.status()
+        );
+        (u.heard)("停止", true, false);
+        (u.done)(Default::default());
+        Ok(())
+    });
+
+    let res = live.run("帮我打开记事本", 5.0, &[], 0.0, Some(listen));
+
+    assert_eq!(res.status, "stopped");
+    let ack = VoicePersona::FemaleCute.ack_stopped();
+    assert!(wait_for_spoken(&spoken, &spoken_cvar, ack, Duration::from_secs(2)));
+    let core_stop_say = kalino_base::lang::tr("Okay, stopped.", &[]);
+    let spoken_list = spoken.lock().unwrap();
+    let ack_count = spoken_list.iter().filter(|(t, _)| t == ack).count();
+    assert_eq!(ack_count, 1, "ack_stopped must be spoken once: {spoken_list:?}");
+    assert!(
+        !spoken_list.iter().any(|(t, _)| t == &core_stop_say),
+        "Core's duplicate 'Okay, stopped.' must be suppressed: {spoken_list:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

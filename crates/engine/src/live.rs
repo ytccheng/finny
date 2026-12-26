@@ -125,6 +125,34 @@ pub const BUSY: [&str; 2] = ["working", "choosing"];
 /// Shown in the conversation.
 pub const NOTED: [&str; 5] = [Overlay::DONE, Overlay::STUCK, Overlay::PAUSED, Overlay::HALTED, Overlay::STOPPED];
 
+// [finny hook]
+/// Matches `Core::under_way()` (excluding terminal `"cancelled"`): any active, waiting,
+/// offline, paused, halted, or stuck task state.
+fn core_under_way(st: &CoreState) -> bool {
+    st.status != "cancelled"
+        && !["idle", "listening"].contains(&st.status.as_str())
+        && !OVER.contains(&st.status.as_str())
+}
+
+// [finny hook]
+/// Whether delivering `Control("stop")` to `Core` will emit `Effect::Say(tr("Okay, stopped."))`.
+fn core_stop_will_say(st: &CoreState) -> bool {
+    if st.status == "cancelled" {
+        return false;
+    }
+    if !st.session {
+        return true;
+    }
+    !st.halted && core_under_way(st)
+}
+
+// [finny hook]
+/// Whether `status` is part of an in-progress task (including mid-task safety confirmation,
+/// temporary offline backoff, or pause/halt) where `ProgressSnapshot` and `ack_start` should persist.
+fn is_active_task_status(status: &str) -> bool {
+    matches!(status, "working" | "choosing" | "offline" | "paused" | "halted")
+}
+
 // ------------------------------------------------------------------------------------------ what the runtime is given
 
 /// What the runtime reads of the core between events (the Python runtime reads these off the Core itself).
@@ -889,14 +917,15 @@ impl Shared {
     /// active task (leaving the session ready for the next request), and speaks confirmation.
     pub fn pet_stop(&self) {
         self.companion_stop_gen.fetch_add(1, Ordering::SeqCst);
-        let was_busy = BUSY.contains(&self.status().as_str());
+        let core_st = self.core_state();
+        let will_say = core_stop_will_say(&core_st);
         let seq = self.control("stop");
         self.log(Who::USER, "stopped from pet", false, &[]);
         if let Some(c) = &self.companion {
             c.cancel_speech();
             let ack = c.settings().voice.ack_stopped();
             c.snapshot.set_status("stopped");
-            if was_busy {
+            if will_say {
                 self.companion_suppress_stop_say.store(true, Ordering::SeqCst);
             }
             *lock(&self.companion_pet_state) = "stopped".into();
@@ -1027,7 +1056,7 @@ impl Shared {
                 self.log(Who::ASSISTANT, &format!("side modify: {ack}"), false, &[]);
                 self.push_pet(json!({"pet_text": ack}));
                 c.speak(ack);
-                c.snapshot.set_goal(&text);
+                c.snapshot.update(|snap| snap.goal = text.clone());
                 self.put(Typed { t: self.now().into(), text });
             }
             SideRoute::Ignore => {
@@ -3034,11 +3063,13 @@ impl Live {
                 let prev_status = self.s.status();
                 let effects = self.core.stream(ev);
                 *lock(&self.s.core) = self.core.state();
+                // [finny hook]
+                self.before_core_effects(&prev_status);
                 for e in effects {
                     self.effect(e);
                 }
                 // [finny hook]
-                self.on_core_state_updated(&prev_status);
+                self.after_core_effects(&prev_status);
             }
             Some(Ev::Gone(key)) => {
                 lock(&self.pending).remove(&key);
@@ -3107,10 +3138,25 @@ impl Live {
         let prev_status = self.s.status();
         let effects = self.core.handle(ev);
         *lock(&self.s.core) = self.core.state();
+        self.before_core_effects(&prev_status);
         for e in effects {
             self.effect(e);
         }
-        self.on_core_state_updated(&prev_status);
+        self.after_core_effects(&prev_status);
+    }
+
+    // [finny hook]
+    /// Close any open speculative or void utterance in `Core` when the companion intercepts its
+    /// final, preventing dangling `core.speaking`, `core.void`, or leaked partial plans.
+    fn close_core_utterance(&mut self, t: Num) {
+        if self.s.core_state().speaking {
+            self.deliver_to_core(Event::Speech(kalino_base::protocol::Speech {
+                t,
+                text: String::new(),
+                r#final: true,
+                lull: false,
+            }));
+        }
     }
 
     // [finny hook]
@@ -3125,7 +3171,7 @@ impl Live {
         };
         let core_state = self.s.core_state();
         let is_working = core_state.status == "working";
-        let is_busy = BUSY.contains(&core_state.status.as_str());
+        let is_under_way = core_under_way(&core_state);
 
         if let Some(cmd) = match_local_command(&s.text) {
             match cmd {
@@ -3134,11 +3180,13 @@ impl Live {
                     if !already {
                         self.s.companion_stop_gen.fetch_add(1, Ordering::SeqCst);
                         c.cancel_speech();
-                        if is_busy {
+                        if is_under_way || (!core_state.session && core_state.status != "cancelled") {
                             let seq = self.s.control("stop");
                             let ack = c.settings().voice.ack_stopped();
                             c.snapshot.set_status("stopped");
-                            self.s.companion_suppress_stop_say.store(true, Ordering::SeqCst);
+                            if core_stop_will_say(&core_state) {
+                                self.s.companion_suppress_stop_say.store(true, Ordering::SeqCst);
+                            }
                             *lock(&self.s.companion_pet_state) = "stopped".into();
                             self.s.push_pet(json!({"pet_state": "stopped", "pet_text": ack}));
                             c.speak(ack);
@@ -3152,56 +3200,25 @@ impl Live {
                     if s.r#final {
                         self.s.companion_stopped_utterance.store(false, Ordering::SeqCst);
                         self.s.companion_local_utterance.store(false, Ordering::SeqCst);
+                        self.close_core_utterance(s.t);
                     }
                     return true;
                 }
-                LocalCommand::SetVoice(v) => {
+                other => {
                     if !s.r#final {
                         self.s.companion_local_utterance.store(true, Ordering::SeqCst);
                         c.cancel_speech();
                     } else {
                         self.s.companion_local_utterance.store(false, Ordering::SeqCst);
-                        self.s.set_voice(v.id());
-                    }
-                    return true;
-                }
-                LocalCommand::SetOutfit(o) => {
-                    if !s.r#final {
-                        self.s.companion_local_utterance.store(true, Ordering::SeqCst);
-                        c.cancel_speech();
-                    } else {
-                        self.s.companion_local_utterance.store(false, Ordering::SeqCst);
-                        self.s.set_outfit(o.id());
-                    }
-                    return true;
-                }
-                LocalCommand::SetEffect(e) => {
-                    if !s.r#final {
-                        self.s.companion_local_utterance.store(true, Ordering::SeqCst);
-                        c.cancel_speech();
-                    } else {
-                        self.s.companion_local_utterance.store(false, Ordering::SeqCst);
-                        self.s.set_effect(e.id());
-                    }
-                    return true;
-                }
-                LocalCommand::SetRoam(on) => {
-                    if !s.r#final {
-                        self.s.companion_local_utterance.store(true, Ordering::SeqCst);
-                        c.cancel_speech();
-                    } else {
-                        self.s.companion_local_utterance.store(false, Ordering::SeqCst);
-                        self.s.set_roam(on);
-                    }
-                    return true;
-                }
-                LocalCommand::SetMute(muted) => {
-                    if !s.r#final {
-                        self.s.companion_local_utterance.store(true, Ordering::SeqCst);
-                        c.cancel_speech();
-                    } else {
-                        self.s.companion_local_utterance.store(false, Ordering::SeqCst);
-                        self.s.set_mute(muted);
+                        self.close_core_utterance(s.t);
+                        match other {
+                            LocalCommand::SetVoice(v) => self.s.set_voice(v.id()),
+                            LocalCommand::SetOutfit(o) => self.s.set_outfit(o.id()),
+                            LocalCommand::SetEffect(e) => self.s.set_effect(e.id()),
+                            LocalCommand::SetRoam(on) => self.s.set_roam(on),
+                            LocalCommand::SetMute(muted) => self.s.set_mute(muted),
+                            LocalCommand::Stop => unreachable!(),
+                        }
                     }
                     return true;
                 }
@@ -3211,6 +3228,8 @@ impl Live {
         if self.s.companion_stopped_utterance.load(Ordering::SeqCst) {
             if s.r#final {
                 self.s.companion_stopped_utterance.store(false, Ordering::SeqCst);
+                self.s.companion_local_utterance.store(false, Ordering::SeqCst);
+                self.close_core_utterance(s.t);
             }
             return true;
         }
@@ -3249,36 +3268,60 @@ impl Live {
     }
 
     // [finny hook]
-    fn on_core_state_updated(&self, prev_status: &str) {
+    /// Run BEFORE effects so `set_goal` initializes the snapshot before any same-tick `Effect::Dispatch`
+    /// records `current_step`, and preserves progress across mid-task sub-states (`choosing`/`offline`).
+    fn before_core_effects(&self, prev_status: &str) {
         let Some(c) = &self.s.companion else { return };
         let st = self.s.core_state();
         if st.status == "working" {
-            if !st.segments.is_empty() && !self.s.companion_started_spoken.swap(true, Ordering::SeqCst) {
-                let goal = st
-                    .segments
-                    .iter()
-                    .map(|w| w.text.as_str())
-                    .filter(|t| !t.trim().is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                c.snapshot.set_goal(goal);
+            let goal = st
+                .segments
+                .iter()
+                .map(|w| w.text.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !is_active_task_status(prev_status) {
+                // Brand-new task entry (even if started from a speculative partial before segments commit):
+                // reset prior task progress before any same-tick `Effect::Dispatch`.
+                c.snapshot.set_goal(goal.clone());
                 c.snapshot.set_status("working");
                 self.s.companion_said_this_turn.store(false, Ordering::SeqCst);
                 self.s.companion_suppress_stop_say.store(false, Ordering::SeqCst);
+            } else if prev_status != "working" {
+                // Resuming an already-active task from choosing/offline/paused/halted:
+                // keep steps_done & recent_steps intact, and allow `ack_done()` on later completion.
+                c.snapshot.set_status("working");
+                self.s.companion_said_this_turn.store(false, Ordering::SeqCst);
+            }
+            if !st.segments.is_empty() && !self.s.companion_started_spoken.swap(true, Ordering::SeqCst) {
+                if is_active_task_status(prev_status) {
+                    c.snapshot.update(|snap| {
+                        snap.goal = goal;
+                        snap.status = "working".into();
+                    });
+                }
                 let ack = c.settings().voice.ack_start();
                 c.speak(ack);
-            } else if prev_status != "working" {
-                c.snapshot.set_status("working");
             }
-        } else {
+        }
+    }
+
+    // [finny hook]
+    /// Run AFTER effects so any same-tick `Effect::Say` sets `companion_said_this_turn` before
+    /// checking whether to speak `ack_done()`, and keep task-started state across `choosing`/`offline`.
+    fn after_core_effects(&self, prev_status: &str) {
+        let Some(c) = &self.s.companion else { return };
+        let st = self.s.core_state();
+        if !is_active_task_status(&st.status) {
             self.s.companion_started_spoken.store(false, Ordering::SeqCst);
-            if st.status != prev_status {
-                c.snapshot.set_status(&st.status);
-                if st.status == "done" && !self.s.companion_said_this_turn.load(Ordering::SeqCst) {
-                    let ack = c.settings().voice.ack_done();
-                    self.s.push_pet(json!({"pet_state": "happy", "pet_text": ack}));
-                    c.speak(ack);
-                }
+        }
+        if st.status != prev_status {
+            c.snapshot.set_status(&st.status);
+            if st.status == "done" && !self.s.companion_said_this_turn.load(Ordering::SeqCst) {
+                let ack = c.settings().voice.ack_done();
+                self.s.push_pet(json!({"pet_state": "happy", "pet_text": ack}));
+                c.speak(ack);
             }
         }
         self.s.sync_pet_state(&st.status);
