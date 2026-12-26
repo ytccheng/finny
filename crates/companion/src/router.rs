@@ -420,23 +420,43 @@ fn match_outfit(lower: &str, bare: &str) -> Option<OutfitId> {
 }
 
 fn match_effect(lower: &str, bare: &str) -> Option<EffectId> {
-    let has_effect_noun = contains_any(bare, &["特效", "光效", "粒子", "效果", "光环", "拖尾"])
-        || contains_any(lower, &["effect", "vfx", "fx"]);
-    let has_specific_effect_name = contains_any(
-        bare,
-        &["星光拖尾", "星光", "赛博脉冲", "元气冲刺", "声波光环", "光环", "拖尾"],
-    );
-    let has_disable_verb = contains_any(
-        bare,
-        &["关闭", "关掉", "取消", "不要", "不用", "别开", "别用", "无特效", "没特效", "去特效", "去掉"],
-    ) || contains_any(
-        lower,
-        &["turn off", "disable", "no effect", "no effects", "effects off", "effect off", "remove effect"],
-    );
-
-    if (has_effect_noun || has_specific_effect_name) && has_disable_verb {
+    // Explicit self-contained English pet-effect disable phrases (never generic "no effect")
+    const DISABLE_EN_PET_EFFECT: &[&str] = &[
+        "turn off pet effect",
+        "turn off pet effects",
+        "disable pet effect",
+        "disable pet effects",
+        "minimal effect",
+        "minimal effects",
+    ];
+    if contains_any(lower, DISABLE_EN_PET_EFFECT) {
         return Some(EffectId::Minimal);
     }
+
+    let has_disable_effect_target = contains_any(
+        bare,
+        &[
+            "特效", "光效", "粒子", "光环", "拖尾", "星光", "赛博脉冲", "元气冲刺", "声波光环",
+        ],
+    ) || has_ascii_word(lower, "vfx")
+        || has_ascii_word(lower, "fx");
+    let has_disable_verb = contains_any(
+        bare,
+        &[
+            "关闭", "关掉", "取消", "不要", "不用", "别开", "别用", "无特效", "没特效", "去特效",
+            "去掉",
+        ],
+    ) || contains_any(lower, &["turn off", "disable"]);
+
+    if has_disable_effect_target && has_disable_verb {
+        return Some(EffectId::Minimal);
+    }
+
+    let has_effect_noun = contains_any(bare, &["特效", "光效", "粒子", "光环", "拖尾"])
+        || has_ascii_word(lower, "effect")
+        || has_ascii_word(lower, "effects")
+        || has_ascii_word(lower, "vfx")
+        || has_ascii_word(lower, "fx");
 
     if !has_effect_noun {
         return None;
@@ -734,13 +754,30 @@ mod tests {
         assert_eq!(match_local_command("don\u{2019}t mute"), Some(LocalCommand::SetMute(false)));
         assert_eq!(match_local_command("unmute"), Some(LocalCommand::SetMute(false)));
 
-        // Normal desktop requests must NOT be hijacked as local commands
+        assert_eq!(
+            match_local_command("turn off pet effects"),
+            Some(LocalCommand::SetEffect(EffectId::Minimal))
+        );
+        assert_eq!(
+            match_local_command("minimal effect"),
+            Some(LocalCommand::SetEffect(EffectId::Minimal))
+        );
+
+        // Normal desktop requests and mid-task feedback must NOT be hijacked as local commands
         assert_eq!(match_local_command("帮我打开浏览器查一下今天天气"), None);
         assert_eq!(match_local_command("把表格里的字体改成黑色"), None);
         assert_eq!(match_local_command("check my commute time"), None);
         assert_eq!(match_local_command("帮我换个可爱的女生壁纸"), None);
         assert_eq!(match_local_command("帮我把衣服换个酷一点的男款"), None);
         assert_eq!(match_local_command("不要跑这个测试"), None);
+        assert_eq!(match_local_command("that click had no effect"), None);
+        assert_eq!(match_local_command("this setting has no effect"), None);
+        assert_eq!(match_local_command("把PPT里的动画效果去掉"), None);
+        assert_eq!(match_local_command("取消图片阴影效果"), None);
+        assert_eq!(match_local_command("不用看效果了，直接发出去"), None);
+        assert_eq!(match_local_command("关闭过渡效果"), None);
+        assert_eq!(match_local_command("disable the effective date filter"), None);
+        assert_eq!(match_local_command("turn off sound effects"), None);
     }
 
     #[test]
