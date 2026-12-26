@@ -43,11 +43,14 @@ pub struct Settings {
     pub trigger: Vec<u16>,
     /// Heard all the time or not, as the user chose; None until they have.
     pub always: Option<bool>,
-    pub panel: bool,
+    // [finny hook]
+    /// Whether the conversation panel shows, as the user explicitly chose; None until they toggle it.
+    pub panel: Option<bool>,
     /// Where the user put the panel and how big they made it; None until they have.
     pub place: Option<Place>,
     // [finny hook]
-    pub pet_mode: bool,
+    /// Persisted user preference for pet mode; None until explicitly set (`KALINO_PET=0` is runtime-only).
+    pub pet_mode: Option<bool>,
     pub pet_outfit: String,
     pub pet_effect: String,
     pub pet_roam: bool,
@@ -59,20 +62,13 @@ pub struct Settings {
 impl Settings {
     /// The settings a file holds; what it lacks is as at the first start.
     pub fn of(v: &Value) -> Settings {
-        Self::of_with_pet_env(v, pet_env_enabled())
-    }
-
-    // [finny hook]
-    /// Parse settings with explicit `env_pet` (`KALINO_PET != "0"`): in Clean Pet Mode (`pet_mode == true`),
-    /// `panel` defaults to `false` unless explicitly set in `settings.json`; in `--no-pet` mode (`env_pet == false`),
-    /// `pet_mode` is forced `false` and `panel` defaults to `true`.
-    pub fn of_with_pet_env(v: &Value, env_pet: bool) -> Settings {
         let trigger: Vec<u16> = v["trigger"].as_array().map_or(vec![], |a| {
             a.iter().filter_map(|k| k.as_u64()).filter_map(|k| u16::try_from(k).ok()).collect()
         });
         let place: Vec<f64> = v["place"].as_array().map_or(vec![], |a| a.iter().filter_map(Value::as_f64).collect());
-        let pet_mode = if !env_pet { false } else { v["pet_mode"].as_bool().unwrap_or(true) };
-        let panel = v["panel"].as_bool().unwrap_or(!pet_mode);
+        // [finny hook]
+        let pet_mode = v["pet_mode"].as_bool();
+        let panel = v["panel"].as_bool();
         let pet_outfit = v["pet_outfit"]
             .as_str()
             .and_then(PetOutfit::from_id)
@@ -114,21 +110,43 @@ impl Settings {
         }
     }
 
+    // [finny hook]
+    /// Whether desktop pet mode is active in this run (`KALINO_PET=0` is a runtime-only override).
+    pub fn pet_active_with_env(&self, env_pet: bool) -> bool {
+        env_pet && self.pet_mode.unwrap_or(true)
+    }
+
+    // [finny hook]
+    pub fn pet_active(&self) -> bool {
+        self.pet_active_with_env(pet_env_enabled())
+    }
+
+    // [finny hook]
+    /// Whether the conversation panel should be shown: explicit user choice if toggled,
+    /// otherwise hidden in Clean Pet Mode (`pet_active == true`) and shown in `--no-pet` mode (`pet_active == false`).
+    pub fn shows_panel(&self, pet_active: bool) -> bool {
+        self.panel.unwrap_or(!pet_active)
+    }
+
     /// The settings as the file holds them. A choice the user has not made is left out: written down with the others,
     /// it would read as theirs from then on, whatever the first start comes to be ("always", an older agent's, was
     /// written so, and is not read).
     pub fn json(&self) -> Value {
         let mut out = Json::new();
         out.insert("trigger".into(), json!(self.trigger));
-        out.insert("panel".into(), json!(self.panel));
+        // [finny hook] Omit panel and pet_mode until explicitly set so Clean Pet Mode and --no-pet never clobber each other.
+        if let Some(panel) = self.panel {
+            out.insert("panel".into(), json!(panel));
+        }
         if let Some(always) = self.always {
             out.insert("always_listen".into(), json!(always));
         }
         if let Some(place) = self.place {
             out.insert("place".into(), json!(place));
         }
-        // [finny hook]
-        out.insert("pet_mode".into(), json!(self.pet_mode));
+        if let Some(pet_mode) = self.pet_mode {
+            out.insert("pet_mode".into(), json!(pet_mode));
+        }
         out.insert("pet_outfit".into(), json!(self.pet_outfit));
         out.insert("pet_effect".into(), json!(self.pet_effect));
         out.insert("pet_roam".into(), json!(self.pet_roam));
@@ -165,9 +183,11 @@ mod tests {
 
     #[test]
     fn clean_pet_mode_defaults_from_null() {
-        let s = Settings::of_with_pet_env(&Value::Null, true);
-        assert!(s.pet_mode);
-        assert!(!s.panel, "Clean Pet Mode must default panel to false");
+        let s = Settings::of(&Value::Null);
+        assert_eq!(s.pet_mode, None);
+        assert_eq!(s.panel, None);
+        assert!(s.pet_active_with_env(true));
+        assert!(!s.shows_panel(true), "Clean Pet Mode must default panel to hidden");
         assert_eq!(s.pet_outfit, "ocean");
         assert_eq!(s.pet_effect, "aura");
         assert!(s.pet_roam);
@@ -177,40 +197,69 @@ mod tests {
     }
 
     #[test]
-    fn settings_of_null_matches_clean_pet_mode_when_env_not_zero() {
-        // Unless KALINO_PET=0 is set in the environment, Settings::of(&Value::Null) enables Clean Pet Mode.
-        let env_pet = std::env::var("KALINO_PET").map_or(true, |v| v.trim() != "0");
-        let s = Settings::of(&Value::Null);
-        assert_eq!(s.pet_mode, env_pet);
-        assert_eq!(s.panel, !env_pet);
-        assert_eq!(s.pet_outfit, "ocean");
-        assert_eq!(s.pet_effect, "aura");
-        assert_eq!(s.voice, "female_cute");
-        assert!(s.pet_roam);
+    fn explicit_panel_toggle_persists_across_restarts() {
+        // Explicit panel=true in Clean Pet Mode persists across restarts.
+        let mut s = Settings::of(&Value::Null);
+        s.panel = Some(true);
+        let reloaded = Settings::of(&s.json());
+        assert_eq!(reloaded.panel, Some(true));
+        assert!(reloaded.pet_active_with_env(true));
+        assert!(reloaded.shows_panel(true));
+
+        // Explicit panel=false also persists across restarts (including --no-pet).
+        let mut s_off = Settings::of(&Value::Null);
+        s_off.panel = Some(false);
+        let reloaded_off = Settings::of(&s_off.json());
+        assert_eq!(reloaded_off.panel, Some(false));
+        assert!(!reloaded_off.shows_panel(false));
     }
 
     #[test]
-    fn explicit_panel_true_is_respected_in_pet_mode() {
-        let s = Settings::of_with_pet_env(&json!({"panel": true}), true);
-        assert!(s.pet_mode);
-        assert!(s.panel);
+    fn no_pet_runtime_save_does_not_clobber_next_normal_run() {
+        // Session 1: launched with --no-pet (KALINO_PET=0), user modifies a non-panel setting and saves.
+        let mut s = Settings::of(&Value::Null);
+        let pet_active_session_1 = s.pet_active_with_env(false);
+        assert!(!pet_active_session_1);
+        assert!(s.shows_panel(pet_active_session_1), "--no-pet must show conversation panel by default");
+        s.always = Some(false);
+        let saved = s.json();
+        assert!(saved.get("pet_mode").is_none(), "runtime --no-pet override must not persist pet_mode=false");
+        assert!(saved.get("panel").is_none(), "untoggled panel must not be persisted");
+
+        // Session 2: next normal run (KALINO_PET unset/1) still starts in Clean Pet Mode.
+        let next = Settings::of(&saved);
+        let pet_active_session_2 = next.pet_active_with_env(true);
+        assert!(pet_active_session_2, "pet mode must remain active on next normal run");
+        assert!(!next.shows_panel(pet_active_session_2), "Clean Pet Mode must still hide panel by default");
+        assert_eq!(next.always, Some(false));
     }
 
     #[test]
-    fn no_pet_mode_defaults_panel_to_true() {
-        let s = Settings::of_with_pet_env(&Value::Null, false);
-        assert!(!s.pet_mode);
-        assert!(s.panel, "upstream --no-pet mode must default panel to true");
+    fn clean_pet_mode_save_restores_panel_on_next_no_pet_run() {
+        // Session 1: Clean Pet Mode saves outfit/voice/roam without toggling panel.
+        let mut s = Settings::of(&Value::Null);
+        assert!(s.pet_active_with_env(true));
+        assert!(!s.shows_panel(true));
+        s.pet_outfit = "sakura".into();
+        s.voice = "male_warm".into();
+        s.pet_roam = false;
+        let saved = s.json();
+        assert!(saved.get("panel").is_none(), "saving pet settings must not persist panel=false");
 
-        let explicit_off = Settings::of_with_pet_env(&json!({"panel": false, "pet_mode": true}), false);
-        assert!(!explicit_off.pet_mode, "KALINO_PET=0 must override persisted pet_mode");
-        assert!(!explicit_off.panel);
+        // Session 2: launched with --no-pet (KALINO_PET=0) restores panel=true while keeping pet prefs.
+        let next = Settings::of(&saved);
+        let pet_active_session_2 = next.pet_active_with_env(false);
+        assert!(!pet_active_session_2);
+        assert!(next.shows_panel(pet_active_session_2), "--no-pet run must restore conversation panel");
+        assert_eq!(next.pet_outfit, "sakura");
+        assert_eq!(next.voice, "male_warm");
+        assert!(!next.pet_roam);
     }
 
     #[test]
     fn pet_settings_round_trip_and_file_persistence() {
-        let mut s = Settings::of_with_pet_env(&Value::Null, true);
-        s.panel = true;
+        let mut s = Settings::of(&Value::Null);
+        s.panel = Some(true);
         s.pet_outfit = "sakura".into();
         s.pet_effect = "sparkle".into();
         s.pet_roam = false;
@@ -219,15 +268,13 @@ mod tests {
         s.muted = true;
 
         let encoded = s.json();
-        let decoded = Settings::of_with_pet_env(&encoded, true);
+        let decoded = Settings::of(&encoded);
         assert_eq!(decoded, s);
 
         let dir = std::env::temp_dir().join(format!("finny-settings-test-{}", std::process::id()));
         let path = dir.join("settings.json");
         s.save(&path);
-        let raw = std::fs::read(&path).expect("settings.json written");
-        let parsed: Value = serde_json::from_slice(&raw).expect("valid json");
-        let loaded = Settings::of_with_pet_env(&parsed, true);
+        let loaded = Settings::load(&path);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(loaded, s);
     }
@@ -242,7 +289,7 @@ mod tests {
             "pet_roam": false,
             "muted": true
         });
-        let s = Settings::of_with_pet_env(&v, true);
+        let s = Settings::of(&v);
         assert_eq!(s.pet_outfit, "ocean");
         assert_eq!(s.pet_effect, "aura");
         assert_eq!(s.voice, "female_cute");

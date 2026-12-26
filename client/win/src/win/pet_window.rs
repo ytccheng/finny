@@ -71,6 +71,7 @@ struct Host {
     rt: Mutex<Option<Runtime>>,
     hwnd: AtomicIsize,
     aside: AtomicBool,
+    resting: AtomicBool,
     voice_level: AtomicU64,
 }
 
@@ -81,6 +82,7 @@ fn host() -> &'static Host {
         rt: Mutex::new(None),
         hwnd: AtomicIsize::new(0),
         aside: AtomicBool::new(false),
+        resting: AtomicBool::new(false),
         voice_level: AtomicU64::new(0.0_f64.to_bits()),
     })
 }
@@ -172,6 +174,7 @@ pub fn show(on: bool) {
             sync_timer(h);
         } else {
             let _ = KillTimer(Some(h), ANIM_TIMER);
+            host().resting.store(false, Ordering::Release);
             if let Ok(mut guard) = host().rt.lock() {
                 if let Some(rt) = guard.as_mut() {
                     rt.timer_fps = 0;
@@ -224,7 +227,12 @@ pub fn contains(x: i32, y: i32) -> bool {
 pub fn on_voice(level: f64) {
     let clamped = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
     host().voice_level.store(clamped.to_bits(), Ordering::Relaxed);
-    if clamped > 0.04 {
+    if clamped > 0.04
+        && host()
+            .resting
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
         post_msg(WM_PET_WAKE);
     }
 }
@@ -412,6 +420,7 @@ pub fn create(agent: Arc<Agent>, initial: PetInit) {
         host().hwnd.store(h.0 as isize, Ordering::Relaxed);
         render(h);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        host().resting.store(init_fps < 30, Ordering::Release);
         SetTimer(Some(h), ANIM_TIMER, (1000 / init_fps).max(16), None);
     }
 }
@@ -585,20 +594,27 @@ fn render(h: HWND) {
 }
 
 fn sync_timer(h: HWND) {
+    sync_timer_min(h, 1);
+}
+
+fn sync_timer_min(h: HWND, min_fps: u32) {
     if !unsafe { IsWindowVisible(h).as_bool() } {
+        host().resting.store(false, Ordering::Release);
         return;
     }
-    let update = {
+    let (update, is_resting) = {
         let mut guard = host().rt.lock().unwrap();
         let Some(rt) = guard.as_mut() else { return };
-        let target = rt.pet.recommended_fps().max(1);
-        if target != rt.timer_fps {
+        let target = rt.pet.recommended_fps().max(min_fps).max(1);
+        let upd = if target != rt.timer_fps {
             rt.timer_fps = target;
             Some((1000 / target).max(16))
         } else {
             None
-        }
+        };
+        (upd, rt.timer_fps < 30)
     };
+    host().resting.store(is_resting, Ordering::Release);
     if let Some(ms) = update {
         unsafe {
             SetTimer(Some(h), ANIM_TIMER, ms, None);
@@ -640,6 +656,10 @@ fn flush_pending_ui_actions() {
 }
 
 fn tick_frame(h: HWND) {
+    tick_frame_with_min_fps(h, 1);
+}
+
+fn tick_frame_with_min_fps(h: HWND, min_fps: u32) {
     let now = monotonic();
     let live_loud = f64::from_bits(host().voice_level.load(Ordering::Relaxed));
     let agent_loud = host().agent.get().map_or(0.0, |a| a.loudness.now());
@@ -657,7 +677,7 @@ fn tick_frame(h: HWND) {
         rt.pet.tick(dt, now, loudness, hov);
     }
     render(h);
-    sync_timer(h);
+    sync_timer_min(h, min_fps);
 }
 
 // ------------------------------------------------------------------ native Win32 popup menus
@@ -920,7 +940,9 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_PET_WAKE => {
-            sync_timer(h);
+            if unsafe { IsWindowVisible(h).as_bool() } {
+                tick_frame_with_min_fps(h, 30);
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
@@ -976,6 +998,9 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 rt.tracking_leave = true;
                 let just_entered = !rt.hovering;
                 rt.hovering = true;
+                if just_entered {
+                    rt.pet.hovering = true;
+                }
 
                 let mut moved_drag = false;
                 if rt.pressed_zone == HitZone::Body {
@@ -1050,9 +1075,6 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if unsafe { GetCapture() } == h {
-                let _ = unsafe { ReleaseCapture() };
-            }
             let (cx, cy) = lparam_point(l);
             let s = scale().max(0.5);
             let lx = cx as f64 / s;
@@ -1087,6 +1109,12 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     }
                 }
             };
+
+            // Release capture AFTER capturing and clearing pressed_zone/dragging (and dropping host().rt),
+            // because ReleaseCapture() synchronously sends WM_CAPTURECHANGED before returning.
+            if unsafe { GetCapture() } == h {
+                let _ = unsafe { ReleaseCapture() };
+            }
 
             match outcome {
                 ClickOutcome::Dragged { save_pos } => {

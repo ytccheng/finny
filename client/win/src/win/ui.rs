@@ -95,7 +95,7 @@ pub(super) fn update_settings(change: impl FnOnce(&mut Settings)) {
 // [finny hook]
 pub(super) fn set_panel(on: bool) {
     panel::show(on);
-    set(|s| s.panel = on);
+    set(|s| s.panel = Some(on));
 }
 
 // [finny hook]
@@ -195,7 +195,7 @@ pub fn show(what: &Json) {
 
 fn caption(text: &str) {
     // [finny hook]
-    if UI.get().is_some_and(|u| u.settings.lock().unwrap().pet_mode) {
+    if UI.get().is_some_and(|u| u.settings.lock().unwrap().pet_active()) {
         if !text.is_empty() {
             let mut m = Json::new();
             m.insert("pet_text".into(), json!(text));
@@ -263,7 +263,7 @@ fn render(hwnd: HWND) {
         px.fill(0);
         let k = |v: f64| (v * s).round() as i32;
         // [finny hook]
-        let pet_mode = u.settings.lock().unwrap().pet_mode;
+        let pet_mode = u.settings.lock().unwrap().pet_active();
         if !pet_mode && !line.is_empty() {
             let size = k(15.0);
             let mut text = line.clone();
@@ -511,7 +511,8 @@ fn set_keys(codes: Vec<u16>) {
 fn menu(hwnd: HWND) {
     let Some(agent) = ui().agent.get() else { return };
     let s = agent.menu_state();
-    let pet_mode = ui().settings.lock().unwrap().pet_mode;
+    // [finny hook]
+    let pet_mode = ui().settings.lock().unwrap().pet_active();
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
@@ -567,7 +568,8 @@ fn menu(hwnd: HWND) {
             7 => {
                 let on = !panel::shown();
                 panel::show(on);
-                set(|s| s.panel = on);
+                // [finny hook]
+                set(|s| s.panel = Some(on));
             }
             // [finny hook]
             8 => {
@@ -840,7 +842,8 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
     }));
     let (shows, place, pet_init) = {
         let s = u.settings.lock().unwrap();
-        let init = s.pet_mode.then(|| pet_window::PetInit {
+        let active = s.pet_active();
+        let init = active.then(|| pet_window::PetInit {
             outfit: s.pet_outfit.clone(),
             effect: s.pet_effect.clone(),
             roam: s.pet_roam,
@@ -848,7 +851,7 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
             voice: s.voice.clone(),
             muted: s.muted,
         });
-        (s.panel, s.place, init)
+        (s.shows_panel(active), s.place, init)
     };
     panel::create(place, panel::Asks { menu: || menu(HWND(ui().tray.load(Ordering::Relaxed) as *mut _)),
                                        placed: |at| set(|s| s.place = at) });
