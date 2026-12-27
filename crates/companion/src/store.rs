@@ -22,6 +22,10 @@ pub struct CompanionSettings {
     pub custom_tts_key: Option<String>,
     pub custom_tts_model: Option<String>,
     pub custom_tts_voice: Option<String>,
+    pub custom_asr_url: Option<String>,
+    pub custom_asr_key: Option<String>,
+    pub custom_asr_model: Option<String>,
+    pub custom_asr_lang: Option<String>,
 }
 
 impl Default for CompanionSettings {
@@ -38,6 +42,10 @@ impl Default for CompanionSettings {
             custom_tts_key: None,
             custom_tts_model: None,
             custom_tts_voice: None,
+            custom_asr_url: None,
+            custom_asr_key: None,
+            custom_asr_model: None,
+            custom_asr_lang: None,
         }
     }
 }
@@ -98,6 +106,10 @@ impl CompanionSettings {
         settings.custom_tts_key = opt_nonempty_str(map, "custom_tts_key");
         settings.custom_tts_model = opt_nonempty_str(map, "custom_tts_model");
         settings.custom_tts_voice = opt_nonempty_str(map, "custom_tts_voice");
+        settings.custom_asr_url = opt_nonempty_str(map, "custom_asr_url");
+        settings.custom_asr_key = opt_nonempty_str(map, "custom_asr_key");
+        settings.custom_asr_model = opt_nonempty_str(map, "custom_asr_model");
+        settings.custom_asr_lang = opt_nonempty_str(map, "custom_asr_lang");
 
         settings
     }
@@ -114,24 +126,20 @@ impl CompanionSettings {
             map.insert("pet_pos".into(), Value::Array(vec![Value::from(x), Value::from(y)]));
         }
         map.insert("no_hand_stop".into(), Value::Bool(self.no_hand_stop));
-        if let Some(ref url) = self.custom_tts_url {
-            if !url.trim().is_empty() {
-                map.insert("custom_tts_url".into(), Value::String(url.trim().into()));
-            }
-        }
-        if let Some(ref key) = self.custom_tts_key {
-            if !key.trim().is_empty() {
-                map.insert("custom_tts_key".into(), Value::String(key.trim().into()));
-            }
-        }
-        if let Some(ref model) = self.custom_tts_model {
-            if !model.trim().is_empty() {
-                map.insert("custom_tts_model".into(), Value::String(model.trim().into()));
-            }
-        }
-        if let Some(ref voice) = self.custom_tts_voice {
-            if !voice.trim().is_empty() {
-                map.insert("custom_tts_voice".into(), Value::String(voice.trim().into()));
+        for (key, val) in [
+            ("custom_tts_url", &self.custom_tts_url),
+            ("custom_tts_key", &self.custom_tts_key),
+            ("custom_tts_model", &self.custom_tts_model),
+            ("custom_tts_voice", &self.custom_tts_voice),
+            ("custom_asr_url", &self.custom_asr_url),
+            ("custom_asr_key", &self.custom_asr_key),
+            ("custom_asr_model", &self.custom_asr_model),
+            ("custom_asr_lang", &self.custom_asr_lang),
+        ] {
+            if let Some(ref s) = val {
+                if !s.trim().is_empty() {
+                    map.insert(key.into(), Value::String(s.trim().into()));
+                }
             }
         }
         Value::Object(map)
@@ -235,6 +243,10 @@ mod tests {
             custom_tts_key: Some("secret-key".into()),
             custom_tts_model: Some("cosyvoice".into()),
             custom_tts_voice: Some("finny".into()),
+            custom_asr_url: Some("https://api.siliconflow.cn/v1/audio/transcriptions".into()),
+            custom_asr_key: Some("asr-key".into()),
+            custom_asr_model: Some("FunAudioLLM/SenseVoiceSmall".into()),
+            custom_asr_lang: Some("zh".into()),
         };
         custom.save(&path).expect("save should succeed");
         let reloaded = CompanionSettings::load(&path);

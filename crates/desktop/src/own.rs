@@ -327,9 +327,19 @@ pub fn open_page(url: &str) {
 /// Preview's Chinese name at 3.4% CER, where 8 words gave 1.5%), and the recognizer keeps the first words of a long
 /// one.
 pub fn vocabulary(named: &[String]) -> Vec<String> {
+    // [finny hook] concise high-frequency Chinese UI hotwords for reliable desktop voice control
+    const FINNY_UI_HOTWORDS: &[&str] = &[
+        "对话框", "输入框", "聊天框", "发送", "文件", "文件夹", "桌面", "关闭", "确定", "取消",
+        "复制", "粘贴", "停下来",
+    ];
     let folders = FOLDERS.iter().flat_map(|path| lang::translations(path.rsplit('/').next().unwrap_or(path)));
     let mut out: Vec<String> = Vec::new();
-    for word in folders.chain(named.iter().cloned()) {
+    for word in FINNY_UI_HOTWORDS
+        .iter()
+        .map(|s| (*s).to_string())
+        .chain(folders)
+        .chain(named.iter().cloned())
+    {
         if !out.contains(&word) {
             out.push(word);
         }

@@ -328,12 +328,43 @@ struct SharedQueue {
     cvar: Condvar,
 }
 
+struct EchoMemory {
+    speaking: bool,
+    last_text: String,
+    last_ended: Option<std::time::Instant>,
+}
+
+/// Normalize text to lowercase alphanumeric / CJK characters for echo similarity checks.
+fn normalize_echo_chars(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(c))
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Returns true if `heard` strongly overlaps with Finny's own recent TTS output.
+pub fn text_resembles_spoken(heard: &str, spoken: &str) -> bool {
+    let h = normalize_echo_chars(heard);
+    let s = normalize_echo_chars(spoken);
+    if h.len() < 2 || s.is_empty() {
+        return false;
+    }
+    let h_str: String = h.iter().collect();
+    let s_str: String = s.iter().collect();
+    if s_str.contains(&h_str) {
+        return true;
+    }
+    let matched = h.iter().filter(|ch| s.contains(ch)).count();
+    matched * 100 >= h.len() * 75
+}
+
 /// Single-worker interruptible speech player with atomic generation-based barge-in.
 pub struct SpeechPlayer {
     gen: Arc<AtomicU64>,
     queue: Arc<SharedQueue>,
     on_speaking: Arc<RwLock<Option<SpeakingCallback>>>,
     speaking_state: Arc<Mutex<bool>>,
+    echo: Arc<Mutex<EchoMemory>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -364,16 +395,22 @@ impl SpeechPlayer {
         });
         let on_speaking = Arc::new(RwLock::new(initial_cb));
         let speaking_state = Arc::new(Mutex::new(false));
+        let echo = Arc::new(Mutex::new(EchoMemory {
+            speaking: false,
+            last_text: String::new(),
+            last_ended: None,
+        }));
 
         let w_gen = Arc::clone(&gen);
         let w_queue = Arc::clone(&queue);
         let w_cb = Arc::clone(&on_speaking);
         let w_speaking = Arc::clone(&speaking_state);
+        let w_echo = Arc::clone(&echo);
 
         let worker = thread::Builder::new()
             .name("finny-speech-player".into())
             .spawn(move || {
-                worker_loop(tts, sink, w_gen, w_queue, w_cb, w_speaking);
+                worker_loop(tts, sink, w_gen, w_queue, w_cb, w_speaking, w_echo);
             })
             .expect("failed to spawn finny-speech-player worker thread");
 
@@ -382,6 +419,7 @@ impl SpeechPlayer {
             queue,
             on_speaking,
             speaking_state,
+            echo,
             worker: Some(worker),
         }
     }
@@ -411,6 +449,10 @@ impl SpeechPlayer {
             let mut is_speaking = self.speaking_state.lock().unwrap_or_else(|e| e.into_inner());
             if self.gen.load(Ordering::SeqCst) == ticket && *is_speaking {
                 *is_speaking = false;
+                let mut em = self.echo.lock().unwrap_or_else(|e| e.into_inner());
+                em.speaking = false;
+                em.last_ended = Some(std::time::Instant::now());
+                drop(em);
                 emit_speaking_locked(&self.on_speaking, false, "");
             }
         }
@@ -442,9 +484,30 @@ impl SpeechPlayer {
         }
         let mut is_speaking = self.speaking_state.lock().unwrap_or_else(|e| e.into_inner());
         if self.gen.load(Ordering::SeqCst) == cancel_gen {
+            if *is_speaking {
+                let mut em = self.echo.lock().unwrap_or_else(|e| e.into_inner());
+                em.speaking = false;
+                em.last_ended = Some(std::time::Instant::now());
+            }
             *is_speaking = false;
             emit_speaking_locked(&self.on_speaking, false, "");
         }
+    }
+
+    /// Returns true if `heard` looks like speaker echo of Finny's own current or just-finished TTS.
+    pub fn is_likely_self_echo(&self, heard: &str, tail_ms: u64) -> bool {
+        let em = self.echo.lock().unwrap_or_else(|e| e.into_inner());
+        if em.last_text.is_empty() {
+            return false;
+        }
+        let in_window = em.speaking
+            || em
+                .last_ended
+                .is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(tail_ms));
+        if !in_window {
+            return false;
+        }
+        text_resembles_spoken(heard, &em.last_text)
     }
 
     /// Current generation counter (useful for diagnostics and tests).
@@ -488,6 +551,7 @@ fn worker_loop(
     queue: Arc<SharedQueue>,
     on_speaking: Arc<RwLock<Option<SpeakingCallback>>>,
     speaking_state: Arc<Mutex<bool>>,
+    echo: Arc<Mutex<EchoMemory>>,
 ) {
     loop {
         let req = {
@@ -522,6 +586,12 @@ fn worker_loop(
                 continue;
             }
             *is_speaking = true;
+            {
+                let mut em = echo.lock().unwrap_or_else(|e| e.into_inner());
+                em.speaking = true;
+                em.last_text = req.text.clone();
+                em.last_ended = None;
+            }
             emit_speaking_locked(&on_speaking, true, &req.text);
         }
 
@@ -533,6 +603,11 @@ fn worker_loop(
             let mut is_speaking = speaking_state.lock().unwrap_or_else(|e| e.into_inner());
             if gen.load(Ordering::SeqCst) == req_gen && *is_speaking {
                 *is_speaking = false;
+                {
+                    let mut em = echo.lock().unwrap_or_else(|e| e.into_inner());
+                    em.speaking = false;
+                    em.last_ended = Some(std::time::Instant::now());
+                }
                 emit_speaking_locked(&on_speaking, false, "");
             }
         }
@@ -987,5 +1062,13 @@ mod tests {
                 SpeakEvent { speaking: false, text: String::new() },
             ]
         );
+    }
+
+    #[test]
+    fn test_text_resembles_spoken_detects_self_echo() {
+        assert!(text_resembles_spoken("好哒，已经帮你停下来啦", "好哒，已经帮你停下来啦！"));
+        assert!(text_resembles_spoken("正在帮你点", "正在帮你点击输入框哦"));
+        assert!(!text_resembles_spoken("把这段话放到对话框里", "好哒，已经帮你停下来啦！"));
+        assert!(!text_resembles_spoken("停", "停下来啦")); // single char ignored
     }
 }

@@ -8,7 +8,10 @@
 - **6 种人设语音（3 女 3 男 × 可爱 / 冷淡 / 热情）**：
   - 女声：`female_cute`（软萌可爱）/ `female_cool`（清冷御姐）/ `female_warm`（元气热情）
   - 男声：`male_cute`（阳光少年）/ `male_cool`（高冷沉稳）/ `male_warm`（热情开朗）
-  - 内置 **Edge Neural TTS** 神经语音 + **Windows SAPI5** 离线自动兜底，结合原生 WASAPI 回声消除与毫秒级插话打断（barge-in）。
+  - 内置升级版 **Microsoft Edge Neural TTS**（最新 `api.msedgeservices.com` 神经语音 + Windows 原生 `msacm32` MP3 解码）+ **Windows 10/11 WinRT OneCore / SAPI5** 离线兜底；并支持在 `companion.json` 中一键接入 **OpenAI 兼容 / 硅基流动 CosyVoice / 火山豆包** 等超拟真云端语音。
+- **高准确语音识别 + 精准屏幕点击**：
+  - 默认开启**整句识别确认（`wait_final`）**、中文桌面高频热词、**扬声器自回声过滤**与桌宠实时回显「听到：xxx / 执行：xxx」；支持一键接入 **硅基流动 SenseVoiceSmall / OpenAI Whisper** 云端高精识别（断网自动回落本地 Qwen3-ASR）。
+  - 默认关闭盲跑批处理（`blind: false`）、开启无损 PNG 截图、放宽 Windows UI Automation 超时并开启任务完成复核（`check_done: 1`），大幅提升对话框/输入框定位准确率。
 - **只认语音停止与主动按钮，动键鼠不再误停**：关闭鼠标移动/点击/滚动与 Esc 自动暂停；只有在你说出停止词（“停止 / 停下 / 别动 / stop / wait”）或点击桌宠「⏹ 停止 / ✕ 关闭」按钮时才会停止。
 - **二头身超萌 Q 版鲸鱼女仆悬浮桌宠（原生 Win32 分层透明窗）**：
   - **能跑能跳可拖拽**：沿任务栏上方自主奔跑巡逻、随语音弹跳、任务完成开心二段跳、点击互动、任意拖拽，可一键切换「自由跑动 / 原地待机」。
@@ -19,29 +22,49 @@
 
 ## Windows 快速使用
 
-### 1. 构建 Windows 可执行文件
+### 1. 直接下载（推荐，免编译）
 
-在 Linux / WSL 环境下安装 `gcc-mingw-w64-x86-64` 与 Rust `x86_64-pc-windows-gnu` 目标后，一键构建：
+前往本仓库 **[Releases](https://github.com/ytccheng/finny/releases)** 页面下载最新版 `finny-windows-x64.zip`（由 GitHub Actions 自动使用原生 MSVC 编译打包），解压到**纯英文路径**（例如 `C:\Finny\`）即可直接运行。
 
-```bash
-bash scripts/build-windows.sh
+如需自行在 Windows 本机从源码编译，请务必将仓库放在**纯英文路径**（例如 `C:\src\finny`），并使用原生 **MSVC 工具链**（`x86_64-pc-windows-msvc`，避免 MinGW 缺少 `dlltool`/`gcc` 及中文路径报错）：
+
+```powershell
+cargo build --release --manifest-path crates/Cargo.toml --bin kalino
+cargo build --release --manifest-path client/win/Cargo.toml --bin kalino-agent
 ```
 
-产物输出至 `dist/finny-windows-x64/`，包含：
-- `finny.exe`（主程序，带语音识别、双通道反馈与 TTS）
-- `kalino-agent.exe`（Windows 桌宠悬浮窗、桌面操作与音频采集代理）
+（Linux / WSL 交叉编译可执行 `bash scripts/build-windows.sh`。）
 
 ### 2. 启动 Finny
 
-将 `finny.exe` 与 `kalino-agent.exe` 放在同一文件夹下（例如 `%LOCALAPPDATA%\Finny\`），在 PowerShell 中运行：
+确保 `finny.exe` 与 `kalino-agent.exe` 在同一目录，在 PowerShell 中运行：
 
 ```powershell
 # 首次登录模型（支持 ChatGPT / DeepSeek / Claude / Gemini / 本地 Ollama 等）
 .\finny.exe login
 
-# 直接启动 Finny（默认开启 Q 版桌宠 + 实时语音反馈 + 禁用键鼠自动停止）
+# 直接启动 Finny（默认开启 Q 版桌宠 + 真人神经语音 + 精准点击模式）
 .\finny.exe --lang zh
 ```
+
+### 3. 可选：接入高准确率云端语音识别（ASR）与超拟真云端配音（TTS）
+
+默认开箱即用、零 Key 免费。如果你想进一步提升中文口语识别率或换用自定义真人音色，可在配置文件 `%APPDATA%\kalino\companion.json`（或 Linux `~/.config/kalino/companion.json`）中添加以下可选字段（以硅基流动为例，也兼容 OpenAI / Groq 等任意 OpenAI 协议接口）：
+
+```json
+{
+  "custom_asr_url": "https://api.siliconflow.cn/v1/audio/transcriptions",
+  "custom_asr_key": "sk-你的Key",
+  "custom_asr_model": "FunAudioLLM/SenseVoiceSmall",
+  "custom_asr_lang": "zh",
+  "custom_tts_url": "https://api.siliconflow.cn/v1/audio/speech",
+  "custom_tts_key": "sk-你的Key",
+  "custom_tts_model": "FunAudioLLM/CosyVoice2-0.5B",
+  "custom_tts_voice": "FunAudioLLM/CosyVoice2-0.5B:anna"
+}
+```
+
+> 也可通过环境变量 `FINNY_ASR_URL` / `FINNY_ASR_KEY` / `FINNY_ASR_MODEL` 和 `FINNY_TTS_URL` / `FINNY_TTS_KEY` / `FINNY_TTS_MODEL` / `FINNY_TTS_VOICE` 临时指定；网络异常时会自动无缝回落到本地语音识别和 Edge / Windows 语音。
 
 ### 常用启动参数
 
@@ -53,6 +76,8 @@ bash scripts/build-windows.sh
 | `--no-tts` | 关闭语音播报（仅保留文字气泡） |
 | `--no-pet` | 关闭桌宠，退回原版右侧聊天面板界面 |
 | `--hand-stop` | 恢复原版“动鼠标/按键即自动暂停”行为 |
+| `--fast-partial` | 开启半句抢跑模式（追求极速响应，可能略降识别准确度） |
+| `--jpeg` | 使用压缩 JPEG 截图（带宽较慢时可选，默认无损 PNG 更清晰） |
 
 ### 语音快捷口令
 

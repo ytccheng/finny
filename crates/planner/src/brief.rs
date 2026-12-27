@@ -341,7 +341,16 @@ pub const AFTER_SCREENSHOT: &str = "{seconds} seconds after the previous screens
 pub fn taken(since: &Since) -> String {
     let when: Vec<String> = [(since.request, AFTER_REQUEST), (since.screenshot, AFTER_SCREENSHOT)].iter()
         .filter_map(|(seconds, after)| seconds.map(|s| after.replace("{seconds}", &format!("{s:.1}")))).collect();
-    if when.is_empty() { String::new() } else { TAKEN.replace("{when}", &when.join(" and ")) }
+    if when.is_empty() {
+        String::new()
+    } else {
+        let mut msg = TAKEN.replace("{when}", &when.join(" and "));
+        // [finny hook] FlashCUA-inspired behavior prompting: avoid misclicking while OS UI is still updating
+        if since.screenshot.is_some_and(|s| s < 1.0) {
+            msg.push_str(" If a window or input box has not finished opening yet, wait briefly instead of clicking again.");
+        }
+        msg
+    }
 }
 
 /// A note with what else the model hears with the same screenshot, each on a line of its own.

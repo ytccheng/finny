@@ -1635,6 +1635,18 @@ impl Shared {
                next: Option<(String, Json)>) {
         self.rest_hand();
         self.view.still(true);
+        // [finny hook] show concise live action target in pet bubble before touching the screen
+        if a.kind != "wait" && self.companion.is_some() {
+            let preview_raw = if !a.label.is_empty() {
+                a.label.clone()
+            } else {
+                lx::caption(&a.kind, &a.target, &a.args, "")
+            };
+            let preview: String = preview_raw.trim().chars().take(24).collect();
+            if !preview.is_empty() {
+                self.push_pet(json!({"pet_text": format!("执行：{preview}")}));
+            }
+        }
         let t = self.now();
         let presses = step_parts(&a.kind, &a.args).iter().any(|(kind, _)| PRESSES.contains(&kind.as_str()));
         if presses {
@@ -3239,6 +3251,16 @@ impl Live {
             return true;
         }
 
+        // [finny hook] Ignore speaker echo of Finny's own currently playing or just-ended TTS
+        // (Stop commands already ran above so the user can always interrupt Finny).
+        if !lx::says_nothing(&s.text) && c.is_likely_self_echo(&s.text, 500) {
+            if s.r#final {
+                self.s.log(Who::RUNTIME, &format!("ignored self-echo ASR: {}", s.text), true, &[]);
+                self.close_core_utterance(s.t);
+            }
+            return true;
+        }
+
         // While actively executing a committed task (and not waiting on CheckYes in "choosing",
         // nor still receiving partials for the initial idle utterance that started this task):
         if is_working && !core_state.speaking {
@@ -3252,6 +3274,10 @@ impl Live {
                 return true;
             }
             c.cancel_speech();
+            let heard_preview: String = s.text.trim().chars().take(24).collect();
+            if !heard_preview.is_empty() {
+                self.s.push_pet(json!({"pet_text": format!("听到：{heard_preview}")}));
+            }
             let user_text = s.text.clone();
             let stop_gen = self.s.companion_stop_gen.load(Ordering::SeqCst);
             self.s.work("side-reply".into(), None, move |shared| {
@@ -3260,9 +3286,15 @@ impl Live {
             return true;
         }
 
-        // Idle or "choosing" or ongoing initial utterance: barge-in TTS on non-empty speech.
+        // Idle or "choosing" or ongoing initial utterance: barge-in TTS on non-empty speech,
+        // and display recognized final command clearly in the pet bubble.
         if !s.r#final && !lx::says_nothing(&s.text) {
             c.cancel_speech();
+        } else if s.r#final && !lx::says_nothing(&s.text) {
+            let heard_preview: String = s.text.trim().chars().take(24).collect();
+            if !heard_preview.is_empty() {
+                self.s.push_pet(json!({"pet_text": format!("听到：{heard_preview}")}));
+            }
         }
         false
     }

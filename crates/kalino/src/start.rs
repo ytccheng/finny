@@ -78,7 +78,10 @@ pub fn running() -> bool {
 /// at its reply's end, so little was gained, and the first step lost its early look and its blind. --stream-acts turns
 /// that on, --no-blind the blind off (cli's START_OFF), --act-most sets the most.
 pub fn start_session() -> Options {
-    Options { look: true, jpeg: true, think_cap: 256, api_think_cap: 1024, stream_acts: false, blind: true, act_most: 12,
+    // [finny hook] accuracy-first defaults: wait for final ASR decode, crisp PNG screenshots,
+    // settle between steps, disable blind multi-step clicks, and verify task completion.
+    Options { look: true, jpeg: false, settle: true, wait_final: true, think_cap: 256, api_think_cap: 1024,
+              stream_acts: false, blind: false, act_most: 12, check_done: 1,
               timeout: 86400.0, follow: true, conversation: true, ahead: 1, hold: 0.5, ..Options::default() }
 }
 

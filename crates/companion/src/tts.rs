@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
@@ -19,13 +19,18 @@ use tungstenite::Message;
 
 /// Microsoft Edge ReadAloud trusted client token.
 pub const TRUSTED_CLIENT_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
-/// Sec-MS-GEC protocol version header/query value.
-pub const SEC_MS_GEC_VERSION: &str = "1-130.0.2849.68";
-const EDGE_HOST: &str = "speech.platform.bing.com";
-const EDGE_PORT: u16 = 443;
+/// Sec-MS-GEC protocol version header/query value (aligned with Edge 159).
+pub const SEC_MS_GEC_VERSION: &str = "1-159.0.4402.55";
+const EDGE_PRIMARY_WSS: &str = "wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1";
+const EDGE_FALLBACK_WSS: &str = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1";
+const EDGE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+    (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0";
 const WIN_EPOCH_OFFSET_SECS: u64 = 11_644_473_600;
-const EDGE_OUTPUT_FORMAT: &str = "riff-24khz-16bit-mono-pcm";
+const EDGE_OUTPUT_FORMAT: &str = "audio-24khz-48kbitrate-mono-mp3";
 const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Global clock skew offset (server_unix_secs - local_unix_secs) updated from HTTP 403 Date headers.
+static CLOCK_SKEW_SECS: AtomicI64 = AtomicI64::new(0);
 
 /// KSDATAFORMAT_SUBTYPE_PCM GUID (`00000001-0000-0010-8000-00aa00389b71`).
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
@@ -306,12 +311,14 @@ fn generate_hex_id() -> String {
     out
 }
 
-fn format_utc_iso8601(unix_secs: u64) -> String {
+fn civil_from_unix(unix_secs: u64) -> (i64, u64, u64, u64, u64, u64, usize) {
     let days = (unix_secs / 86_400) as i64;
     let sod = unix_secs % 86_400;
     let hour = sod / 3600;
     let minute = (sod % 3600) / 60;
     let second = sod % 60;
+    // 1970-01-01 was Thursday (index 4 where Sun=0..Sat=6).
+    let weekday = (days + 4).rem_euclid(7) as usize;
 
     // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
     let z = days + 719_468;
@@ -325,7 +332,457 @@ fn format_utc_iso8601(unix_secs: u64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(month <= 2);
 
+    (year, month, day, hour, minute, second, weekday)
+}
+
+#[cfg(test)]
+fn format_utc_iso8601(unix_secs: u64) -> String {
+    let (year, month, day, hour, minute, second, _) = civil_from_unix(unix_secs);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.000Z")
+}
+
+/// Format UTC unix timestamp in JavaScript Date string format expected by Microsoft Edge ReadAloud.
+/// Example: `Sun Dec 27 2026 11:17:00 GMT+0000 (Coordinated Universal Time)`
+pub fn format_edge_js_timestamp(unix_secs: u64) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (year, month, day, hour, minute, second, weekday) = civil_from_unix(unix_secs);
+    let wday = DAYS[weekday];
+    let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
+    format!("{wday} {mon} {day:02} {year:04} {hour:02}:{minute:02}:{second:02} GMT+0000 (Coordinated Universal Time)")
+}
+
+/// Parse an RFC 2822 / HTTP `Date` header (e.g. `Sun, 27 Dec 2026 11:17:00 GMT`) into Unix seconds.
+pub fn parse_http_date_unix(date_header: &str) -> Option<u64> {
+    let parts: Vec<&str> = date_header.split_whitespace().collect();
+    // Standard IMF-fixdate: ["Sun,", "27", "Dec", "2026", "11:17:00", "GMT"]
+    let (day_str, mon_str, year_str, time_str) = if parts.len() >= 5 && parts[0].ends_with(',') {
+        (parts[1], parts[2], parts[3], parts[4])
+    } else if parts.len() >= 4 {
+        (parts[0], parts[1], parts[2], parts[3])
+    } else {
+        return None;
+    };
+    let day: i64 = day_str.parse().ok()?;
+    let year: i64 = year_str.parse().ok()?;
+    let month: i64 = match mon_str.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let mut hms = time_str.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let minute: i64 = hms.next()?.parse().ok()?;
+    let second: i64 = hms.next()?.parse().ok()?;
+    if !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    // Howard Hinnant's days-from-civil algorithm.
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days.checked_mul(86_400)? + hour * 3600 + minute * 60 + second;
+    u64::try_from(secs).ok()
+}
+
+/// Parsed MPEG Layer III (MP3) stream metadata extracted from the first valid frame header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mp3HeaderInfo {
+    pub data_offset: usize,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bitrate_bps: u32,
+    pub block_size: u16,
+}
+
+/// Skip optional ID3v2 tag and parse the first valid MPEG Layer III frame header.
+pub fn parse_mp3_header(bytes: &[u8]) -> Result<Mp3HeaderInfo, String> {
+    const MPEG1_L3_BITRATES: [u32; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const MPEG2_L3_BITRATES: [u32; 16] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+    const MPEG1_RATES: [u32; 4] = [44_100, 48_000, 32_000, 0];
+    const MPEG2_RATES: [u32; 4] = [22_050, 24_000, 16_000, 0];
+    const MPEG25_RATES: [u32; 4] = [11_025, 12_000, 8_000, 0];
+
+    let mut pos = 0usize;
+    // Skip leading ID3v2 tag if present.
+    if bytes.len() >= 10 && &bytes[0..3] == b"ID3" {
+        let size = (((bytes[6] & 0x7F) as usize) << 21)
+            | (((bytes[7] & 0x7F) as usize) << 14)
+            | (((bytes[8] & 0x7F) as usize) << 7)
+            | ((bytes[9] & 0x7F) as usize);
+        let footer = if (bytes[5] & 0x10) != 0 { 10 } else { 0 };
+        pos = 10usize.saturating_add(size).saturating_add(footer);
+    }
+
+    let scan_end = bytes.len().min(pos.saturating_add(8192));
+    while pos + 4 <= scan_end {
+        if bytes[pos] == 0xFF && (bytes[pos + 1] & 0xE0) == 0xE0 {
+            let b1 = bytes[pos + 1];
+            let b2 = bytes[pos + 2];
+            let b3 = bytes[pos + 3];
+            let version_bits = (b1 >> 3) & 0x03;
+            let layer_bits = (b1 >> 1) & 0x03;
+            let bitrate_idx = ((b2 >> 4) & 0x0F) as usize;
+            let sr_idx = ((b2 >> 2) & 0x03) as usize;
+            let channel_mode = (b3 >> 6) & 0x03;
+
+            // Layer III is layer_bits == 0b01; version_bits == 0b01 is reserved.
+            if layer_bits == 0x01 && version_bits != 0x01 && sr_idx < 3 {
+                let is_mpeg1 = version_bits == 0x03;
+                let bitrate_kbps = if is_mpeg1 {
+                    MPEG1_L3_BITRATES[bitrate_idx]
+                } else {
+                    MPEG2_L3_BITRATES[bitrate_idx]
+                };
+                let sample_rate = match version_bits {
+                    0x03 => MPEG1_RATES[sr_idx],
+                    0x02 => MPEG2_RATES[sr_idx],
+                    0x00 => MPEG25_RATES[sr_idx],
+                    _ => 0,
+                };
+                if bitrate_kbps > 0 && sample_rate > 0 {
+                    let bitrate_bps = bitrate_kbps * 1000;
+                    let channels: u16 = if channel_mode == 0x03 { 1 } else { 2 };
+                    let coeff = if is_mpeg1 { 144 } else { 72 };
+                    let frame_size = (coeff * bitrate_bps) / sample_rate;
+                    if let Ok(block_size) = u16::try_from(frame_size.max(1)) {
+                        return Ok(Mp3HeaderInfo {
+                            data_offset: pos,
+                            sample_rate,
+                            channels,
+                            bitrate_bps,
+                            block_size,
+                        });
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+
+    Err("no valid MPEG Layer III (MP3) frame header found".into())
+}
+
+/// Decode WAV or MP3 audio payload bytes into a 16-bit PCM [`AudioClip`].
+pub fn decode_audio_bytes(raw: &[u8]) -> Result<AudioClip, String> {
+    if raw.len() >= 12 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WAVE" {
+        let mut owned = raw.to_vec();
+        normalize_streaming_wav(&mut owned);
+        return parse_wav_pcm(&owned);
+    }
+    decode_mp3_pcm(raw)
+}
+
+#[cfg(windows)]
+mod win_mp3 {
+    use super::{parse_mp3_header, AudioClip};
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr;
+
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const WAVE_FORMAT_MPEGLAYER3: u16 = 0x0055;
+    const MPEGLAYER3_ID_MPEG: u16 = 1;
+    const MPEGLAYER3_FLAG_PADDING_ISO: u32 = 0x0000_0000;
+    const ACM_STREAMOPENF_NONREALTIME: u32 = 0x0000_0004;
+    const ACM_STREAMSIZEF_SOURCE: u32 = 0x0000_0000;
+    const ACM_STREAMCONVERTF_BLOCKALIGN: u32 = 0x0000_0004;
+    const ACM_STREAMCONVERTF_START: u32 = 0x0000_0010;
+    const ACM_STREAMCONVERTF_END: u32 = 0x0000_0020;
+
+    #[repr(C, packed(1))]
+    #[derive(Clone, Copy)]
+    struct WaveFormatEx {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[repr(C, packed(1))]
+    #[derive(Clone, Copy)]
+    struct MpegLayer3WaveFormat {
+        wfx: WaveFormatEx,
+        w_id: u16,
+        fdw_flags: u32,
+        n_block_size: u16,
+        n_frames_per_block: u16,
+        n_codec_delay: u16,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const DRV_RESERVED: usize = 15;
+    #[cfg(not(target_pointer_width = "64"))]
+    const DRV_RESERVED: usize = 10;
+
+    #[repr(C, packed(1))]
+    struct AcmStreamHeader {
+        cb_struct: u32,
+        fdw_status: u32,
+        dw_user: usize,
+        pb_src: *mut u8,
+        cb_src_length: u32,
+        cb_src_length_used: u32,
+        dw_src_user: usize,
+        pb_dst: *mut u8,
+        cb_dst_length: u32,
+        cb_dst_length_used: u32,
+        dw_dst_user: usize,
+        dw_reserved_driver: [u32; DRV_RESERVED],
+    }
+
+    type HAcmStream = *mut c_void;
+    type FnAcmStreamOpen = unsafe extern "system" fn(
+        *mut HAcmStream,
+        *mut c_void,
+        *const WaveFormatEx,
+        *const WaveFormatEx,
+        *mut c_void,
+        usize,
+        usize,
+        u32,
+    ) -> u32;
+    type FnAcmStreamSize = unsafe extern "system" fn(HAcmStream, u32, *mut u32, u32) -> u32;
+    type FnAcmStreamPrepareHeader =
+        unsafe extern "system" fn(HAcmStream, *mut AcmStreamHeader, u32) -> u32;
+    type FnAcmStreamConvert =
+        unsafe extern "system" fn(HAcmStream, *mut AcmStreamHeader, u32) -> u32;
+    type FnAcmStreamUnprepareHeader =
+        unsafe extern "system" fn(HAcmStream, *mut AcmStreamHeader, u32) -> u32;
+    type FnAcmStreamClose = unsafe extern "system" fn(HAcmStream, u32) -> u32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    struct AcmApi {
+        open: FnAcmStreamOpen,
+        size: FnAcmStreamSize,
+        prepare: FnAcmStreamPrepareHeader,
+        convert: FnAcmStreamConvert,
+        unprepare: FnAcmStreamUnprepareHeader,
+        close: FnAcmStreamClose,
+    }
+
+    fn load_acm() -> Result<&'static AcmApi, String> {
+        static API: std::sync::OnceLock<Result<AcmApi, String>> = std::sync::OnceLock::new();
+        let res = API.get_or_init(|| unsafe {
+            let module = LoadLibraryA(b"msacm32.dll\0".as_ptr());
+            if module.is_null() {
+                return Err("failed to load msacm32.dll".into());
+            }
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let ptr = GetProcAddress(module, concat!($name, "\0").as_ptr());
+                    if ptr.is_null() {
+                        return Err(format!("missing symbol {} in msacm32.dll", $name));
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(ptr)
+                }};
+            }
+            Ok(AcmApi {
+                open: sym!("acmStreamOpen", FnAcmStreamOpen),
+                size: sym!("acmStreamSize", FnAcmStreamSize),
+                prepare: sym!("acmStreamPrepareHeader", FnAcmStreamPrepareHeader),
+                convert: sym!("acmStreamConvert", FnAcmStreamConvert),
+                unprepare: sym!("acmStreamUnprepareHeader", FnAcmStreamUnprepareHeader),
+                close: sym!("acmStreamClose", FnAcmStreamClose),
+            })
+        });
+        res.as_ref().map_err(Clone::clone)
+    }
+
+    struct AcmStreamGuard<'a> {
+        api: &'a AcmApi,
+        handle: HAcmStream,
+    }
+
+    impl Drop for AcmStreamGuard<'_> {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = (self.api.close)(self.handle, 0);
+                }
+            }
+        }
+    }
+
+    pub fn decode_mp3(raw: &[u8]) -> Result<AudioClip, String> {
+        let info = parse_mp3_header(raw)?;
+        let mp3_data = &raw[info.data_offset..];
+        if mp3_data.is_empty() {
+            return Err("MP3 stream has no audio frames".into());
+        }
+
+        let api = load_acm()?;
+        let src_fmt = MpegLayer3WaveFormat {
+            wfx: WaveFormatEx {
+                w_format_tag: WAVE_FORMAT_MPEGLAYER3,
+                n_channels: info.channels,
+                n_samples_per_sec: info.sample_rate,
+                n_avg_bytes_per_sec: (info.bitrate_bps / 8).max(1),
+                n_block_align: 1,
+                w_bits_per_sample: 0,
+                cb_size: 12,
+            },
+            w_id: MPEGLAYER3_ID_MPEG,
+            fdw_flags: MPEGLAYER3_FLAG_PADDING_ISO,
+            n_block_size: info.block_size,
+            n_frames_per_block: 1,
+            n_codec_delay: 0,
+        };
+        let block_align = info.channels * 2;
+        let dst_fmt = WaveFormatEx {
+            w_format_tag: WAVE_FORMAT_PCM,
+            n_channels: info.channels,
+            n_samples_per_sec: info.sample_rate,
+            n_avg_bytes_per_sec: info.sample_rate * u32::from(block_align),
+            n_block_align: block_align,
+            w_bits_per_sample: 16,
+            cb_size: 0,
+        };
+
+        let mut handle: HAcmStream = ptr::null_mut();
+        let open_rc = unsafe {
+            (api.open)(
+                &mut handle,
+                ptr::null_mut(),
+                &src_fmt as *const MpegLayer3WaveFormat as *const WaveFormatEx,
+                &dst_fmt as *const WaveFormatEx,
+                ptr::null_mut(),
+                0,
+                0,
+                ACM_STREAMOPENF_NONREALTIME,
+            )
+        };
+        if open_rc != 0 || handle.is_null() {
+            return Err(format!("acmStreamOpen failed with code {open_rc}"));
+        }
+        let guard = AcmStreamGuard { api, handle };
+
+        let chunk_src_max = 16 * 1024usize;
+        let mut dst_buf_len: u32 = 0;
+        let size_rc = unsafe {
+            (api.size)(guard.handle, chunk_src_max as u32, &mut dst_buf_len, ACM_STREAMSIZEF_SOURCE)
+        };
+        if size_rc != 0 || dst_buf_len == 0 {
+            dst_buf_len = (chunk_src_max * 16) as u32;
+        }
+        let dst_cap = (dst_buf_len as usize).max(65_536);
+        let mut dst_buf = vec![0u8; dst_cap];
+        let mut pcm_bytes = Vec::with_capacity(mp3_data.len().saturating_mul(8));
+
+        let mut offset = 0usize;
+        let mut is_first = true;
+        while offset < mp3_data.len() {
+            let end = (offset + chunk_src_max).min(mp3_data.len());
+            let is_last = end >= mp3_data.len();
+            let mut src_chunk = mp3_data[offset..end].to_vec();
+
+            let mut hdr = AcmStreamHeader {
+                cb_struct: size_of::<AcmStreamHeader>() as u32,
+                fdw_status: 0,
+                dw_user: 0,
+                pb_src: src_chunk.as_mut_ptr(),
+                cb_src_length: src_chunk.len() as u32,
+                cb_src_length_used: 0,
+                dw_src_user: 0,
+                pb_dst: dst_buf.as_mut_ptr(),
+                cb_dst_length: dst_buf.len() as u32,
+                cb_dst_length_used: 0,
+                dw_dst_user: 0,
+                dw_reserved_driver: [0; DRV_RESERVED],
+            };
+
+            let prep_rc = unsafe { (api.prepare)(guard.handle, &mut hdr, 0) };
+            if prep_rc != 0 {
+                return Err(format!("acmStreamPrepareHeader failed with code {prep_rc}"));
+            }
+
+            let mut flags = ACM_STREAMCONVERTF_BLOCKALIGN;
+            if is_first {
+                flags |= ACM_STREAMCONVERTF_START;
+                is_first = false;
+            }
+            if is_last {
+                flags |= ACM_STREAMCONVERTF_END;
+            }
+            let conv_rc = unsafe { (api.convert)(guard.handle, &mut hdr, flags) };
+            let used_src = hdr.cb_src_length_used as usize;
+            let used_dst = (hdr.cb_dst_length_used as usize).min(dst_buf.len());
+            let _ = unsafe { (api.unprepare)(guard.handle, &mut hdr, 0) };
+
+            if conv_rc != 0 {
+                return Err(format!("acmStreamConvert failed with code {conv_rc}"));
+            }
+            if used_dst > 0 {
+                pcm_bytes.extend_from_slice(&dst_buf[..used_dst]);
+            }
+            if used_src == 0 {
+                if is_last {
+                    break;
+                }
+                // Advance past stuck trailing partial frame to avoid infinite loop.
+                offset = end;
+            } else {
+                offset += used_src;
+            }
+        }
+
+        let frame_bytes = usize::from(info.channels) * 2;
+        let aligned = pcm_bytes.len() - (pcm_bytes.len() % frame_bytes);
+        if aligned == 0 {
+            return Err("Windows ACM decoded zero PCM samples from MP3".into());
+        }
+        let (chunks, _) = pcm_bytes[..aligned].as_chunks::<2>();
+        let pcm_i16: Vec<i16> = chunks.iter().map(|&b| i16::from_le_bytes(b)).collect();
+        Ok(AudioClip {
+            sample_rate: info.sample_rate,
+            channels: info.channels,
+            pcm_i16,
+        })
+    }
+}
+
+fn decode_mp3_pcm(raw: &[u8]) -> Result<AudioClip, String> {
+    #[cfg(windows)]
+    {
+        win_mp3::decode_mp3(raw)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = parse_mp3_header(raw)?;
+        Err("native MP3 decoding requires Windows msacm32".into())
+    }
 }
 
 /// Microsoft Edge ReadAloud Neural WebSocket TTS backend.
@@ -336,7 +793,7 @@ pub struct EdgeTts {
 
 impl Default for EdgeTts {
     fn default() -> Self {
-        Self { timeout: Duration::from_millis(2500) }
+        Self { timeout: Duration::from_millis(5000) }
     }
 }
 
@@ -344,68 +801,103 @@ impl EdgeTts {
     pub fn with_timeout(timeout: Duration) -> Self {
         Self { timeout }
     }
-}
 
-impl TtsBackend for EdgeTts {
-    fn name(&self) -> &'static str {
-        "edge"
+    fn effective_unix_secs() -> u64 {
+        let local = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+        let skew = CLOCK_SKEW_SECS.load(Ordering::Relaxed);
+        local.saturating_add(skew).max(0) as u64
     }
 
-    fn synthesize(&self, text: &str, persona: VoicePersona) -> Result<AudioClip, String> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Err("empty text".into());
-        }
+    fn build_endpoint_url(base_wss: &str, use_subscription_key: bool, gec: &str, gec_version: &str, conn_id: &str) -> String {
+        let key_param = if use_subscription_key {
+            "Ocp-Apim-Subscription-Key"
+        } else {
+            "TrustedClientToken"
+        };
+        format!(
+            "{base_wss}?{key_param}={TRUSTED_CLIENT_TOKEN}\
+             &Sec-MS-GEC={gec}\
+             &Sec-MS-GEC-Version={gec_version}\
+             &ConnectionId={conn_id}"
+        )
+    }
 
-        let unix_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    fn synthesize_once(&self, base_wss: &str, use_subscription_key: bool, trimmed: &str, persona: VoicePersona) -> Result<AudioClip, (String, Option<u64>)> {
+        let gec_version = std::env::var("FINNY_EDGE_GEC_VERSION")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| SEC_MS_GEC_VERSION.to_string());
+
+        let unix_secs = Self::effective_unix_secs();
         let gec = sec_ms_gec(unix_secs);
         let conn_id = generate_hex_id();
         let req_id = generate_hex_id();
-        let url = format!(
-            "wss://{EDGE_HOST}/consumer/speech/synthesize/readaloud/edge/v1\
-             ?TrustedClientToken={TRUSTED_CLIENT_TOKEN}\
-             &Sec-MS-GEC={gec}\
-             &Sec-MS-GEC-Version={SEC_MS_GEC_VERSION}\
-             &ConnectionId={conn_id}"
-        );
+        let muid = generate_hex_id().to_ascii_uppercase();
+        let url = Self::build_endpoint_url(base_wss, use_subscription_key, &gec, &gec_version, &conn_id);
 
-        let tcp = connect_tcp_with_timeout(EDGE_HOST, EDGE_PORT, self.timeout)?;
-        let tls = tls_config()?;
-        let server_name = ServerName::try_from(EDGE_HOST.to_string())
-            .map_err(|e| format!("invalid TLS host: {e}"))?;
+        let host_rest = base_wss
+            .strip_prefix("wss://")
+            .ok_or_else(|| (format!("Edge WSS URL must start with wss://: {base_wss}"), None))?;
+        let host = host_rest.split('/').next().unwrap_or("");
+        let (host_name, port) = match host.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+            None => (host, 443),
+        };
+        if host_name.is_empty() {
+            return Err(("Edge WSS URL missing host".into(), None));
+        }
+
+        let tcp = connect_tcp_with_timeout(host_name, port, self.timeout).map_err(|e| (e, None))?;
+        let tls = tls_config().map_err(|e| (e, None))?;
+        let server_name = ServerName::try_from(host_name.to_string())
+            .map_err(|e| (format!("invalid TLS host: {e}"), None))?;
         let conn = ClientConnection::new(tls, server_name)
-            .map_err(|e| format!("TLS connection init failed: {e}"))?;
+            .map_err(|e| (format!("TLS connection init failed: {e}"), None))?;
         let tls_stream = StreamOwned::new(conn, tcp);
 
         let mut request = url
             .as_str()
             .into_client_request()
-            .map_err(|e| format!("invalid Edge TTS WS request: {e}"))?;
+            .map_err(|e| (format!("invalid Edge TTS WS request: {e}"), None))?;
         {
             let headers = request.headers_mut();
+            let muid_cookie = format!("muid={muid};");
             for (name, val) in [
                 ("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"),
                 ("Pragma", "no-cache"),
                 ("Cache-Control", "no-cache"),
-                (
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-                     (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0",
-                ),
-                ("Accept-Language", "en-US,en;q=0.9"),
+                ("User-Agent", EDGE_USER_AGENT),
+                ("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8"),
+                ("Cookie", muid_cookie.as_str()),
             ] {
                 let parsed = val
                     .parse()
-                    .map_err(|e| format!("invalid WS header {name}: {e}"))?;
+                    .map_err(|e| (format!("invalid WS header {name}: {e}"), None))?;
                 headers.insert(name, parsed);
             }
         }
 
         let ws_cfg = WebSocketConfig::default();
-        let (mut ws, _resp) = tungstenite::client::client_with_config(request, tls_stream, Some(ws_cfg))
-            .map_err(|e| format!("Edge TTS WebSocket handshake failed: {e}"))?;
+        let (mut ws, _resp) = match tungstenite::client::client_with_config(request, tls_stream, Some(ws_cfg)) {
+            Ok(pair) => pair,
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp))) => {
+                let status = resp.status().as_u16();
+                let server_secs = if status == 403 {
+                    resp.headers()
+                        .get("date")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_http_date_unix)
+                } else {
+                    None
+                };
+                return Err((format!("Edge TTS HTTP {status} from {host_name}"), server_secs));
+            }
+            Err(e) => {
+                return Err((format!("Edge TTS WebSocket handshake failed ({host_name}): {e}"), None));
+            }
+        };
 
-        let ts = format_utc_iso8601(unix_secs);
+        let ts = format_edge_js_timestamp(unix_secs);
         let speech_cfg = format!(
             "X-Timestamp:{ts}\r\n\
              Content-Type:application/json; charset=utf-8\r\n\
@@ -415,29 +907,29 @@ impl TtsBackend for EdgeTts {
              \"outputFormat\":\"{EDGE_OUTPUT_FORMAT}\"}}}}}}}}"
         );
         ws.send(Message::Text(speech_cfg.into()))
-            .map_err(|e| format!("Edge TTS send speech.config failed: {e}"))?;
+            .map_err(|e| (format!("Edge TTS send speech.config failed: {e}"), None))?;
 
         let ssml = build_edge_ssml(trimmed, persona);
         let ssml_msg = format!(
             "X-RequestId:{req_id}\r\n\
              Content-Type:application/ssml+xml\r\n\
-             X-Timestamp:{ts}\r\n\
+             X-Timestamp:{ts}Z\r\n\
              Path:ssml\r\n\r\n\
              {ssml}"
         );
         ws.send(Message::Text(ssml_msg.into()))
-            .map_err(|e| format!("Edge TTS send ssml failed: {e}"))?;
+            .map_err(|e| (format!("Edge TTS send ssml failed: {e}"), None))?;
 
         let mut acc = EdgeAudioAccumulator::new(MAX_HTTP_RESPONSE_BYTES);
-        let overall_deadline = Instant::now() + self.timeout.saturating_mul(6);
+        let overall_deadline = Instant::now() + self.timeout.saturating_mul(4);
 
         loop {
             if Instant::now() > overall_deadline {
-                return Err("Edge TTS synthesis exceeded overall deadline".into());
+                return Err(("Edge TTS synthesis exceeded overall deadline".into(), None));
             }
             match ws.read() {
                 Ok(Message::Binary(bin)) => {
-                    acc.push_binary(&bin)?;
+                    acc.push_binary(&bin).map_err(|e| (e, None))?;
                 }
                 Ok(Message::Text(txt)) => {
                     if acc.push_text(&txt) {
@@ -453,13 +945,63 @@ impl TtsBackend for EdgeTts {
                     break;
                 }
                 Err(e) => {
-                    return Err(format!("Edge TTS read failed: {e}"));
+                    return Err((format!("Edge TTS read failed: {e}"), None));
                 }
             }
         }
 
         let _ = ws.close(None);
-        acc.finish()
+        acc.finish().map_err(|e| (e, None))
+    }
+}
+
+impl TtsBackend for EdgeTts {
+    fn name(&self) -> &'static str {
+        "edge"
+    }
+
+    fn synthesize(&self, text: &str, persona: VoicePersona) -> Result<AudioClip, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("empty text".into());
+        }
+
+        let mut endpoints: Vec<(String, bool)> = Vec::new();
+        if let Ok(custom) = std::env::var("FINNY_EDGE_WSS_URL") {
+            let trimmed_url = custom.trim();
+            if !trimmed_url.is_empty() {
+                let use_sub_key = trimmed_url.contains("api.msedgeservices.com");
+                endpoints.push((trimmed_url.to_string(), use_sub_key));
+            }
+        }
+        endpoints.push((EDGE_PRIMARY_WSS.to_string(), true));
+        endpoints.push((EDGE_FALLBACK_WSS.to_string(), false));
+
+        let mut errors = Vec::new();
+        for (url, use_sub_key) in endpoints {
+            let prev_gec = sec_ms_gec(Self::effective_unix_secs());
+            match self.synthesize_once(&url, use_sub_key, trimmed, persona) {
+                Ok(clip) => return Ok(clip),
+                Err((err, Some(server_secs))) => {
+                    let local_secs = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs()) as i64;
+                    let new_skew = (server_secs as i64).saturating_sub(local_secs);
+                    CLOCK_SKEW_SECS.store(new_skew, Ordering::Relaxed);
+                    let next_gec = sec_ms_gec(Self::effective_unix_secs());
+                    if next_gec != prev_gec {
+                        match self.synthesize_once(&url, use_sub_key, trimmed, persona) {
+                            Ok(clip) => return Ok(clip),
+                            Err((retry_err, _)) => errors.push(retry_err),
+                        }
+                    } else {
+                        errors.push(err);
+                    }
+                }
+                Err((err, None)) => errors.push(err),
+            }
+        }
+        Err(errors.join(" | "))
     }
 }
 
@@ -502,15 +1044,14 @@ impl EdgeAudioAccumulator {
         false
     }
 
-    fn finish(mut self) -> Result<AudioClip, String> {
+    fn finish(self) -> Result<AudioClip, String> {
         if !self.turn_ended {
             return Err("Edge TTS stream closed before turn.end".into());
         }
         if self.raw_audio.is_empty() {
             return Err("Edge TTS returned no audio data".into());
         }
-        normalize_streaming_wav(&mut self.raw_audio);
-        parse_wav_pcm(&self.raw_audio)
+        decode_audio_bytes(&self.raw_audio)
     }
 }
 
@@ -559,27 +1100,76 @@ impl TtsBackend for SapiTts {
         let guard = TempFileGuard(wav_path.clone());
 
         let script = r#"
-Add-Type -AssemblyName System.Speech
-$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$done = $false
 try {
-    $gender = if ($env:FINNY_TTS_GENDER -eq 'Male') {
-        [System.Speech.Synthesis.VoiceGender]::Male
-    } else {
-        [System.Speech.Synthesis.VoiceGender]::Female
-    }
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime]
+    $null = [Windows.Storage.Streams.DataReader, Windows.Storage.Streams, ContentType=WindowsRuntime]
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    $synth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer
     try {
-        $s.SelectVoiceByHints($gender, [System.Speech.Synthesis.VoiceAge]::NotSet, 0, [System.Globalization.CultureInfo]::GetCultureInfo('zh-CN'))
-    } catch {
-        try { $s.SelectVoiceByHints($gender) } catch {}
+        $wantGender = if ($env:FINNY_TTS_GENDER -eq 'Male') {
+            [Windows.Media.SpeechSynthesis.VoiceGender]::Male
+        } else {
+            [Windows.Media.SpeechSynthesis.VoiceGender]::Female
+        }
+        $zhVoices = @([Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.Language -like 'zh-*' })
+        $pick = $zhVoices | Where-Object { $_.Gender -eq $wantGender -and $_.DisplayName -match 'Natural|Neural|Xiaoxiao|Yunxi' } | Select-Object -First 1
+        if (-not $pick) { $pick = $zhVoices | Where-Object { $_.Gender -eq $wantGender } | Select-Object -First 1 }
+        if (-not $pick) { $pick = $zhVoices | Select-Object -First 1 }
+        if ($pick) { $synth.Voice = $pick }
+        $rate = [int]$env:FINNY_TTS_RATE
+        $speakingRate = 1.0 + ($rate * 0.05)
+        if ($speakingRate -lt 0.6) { $speakingRate = 0.6 }
+        if ($speakingRate -gt 1.6) { $speakingRate = 1.6 }
+        try { $synth.Options.SpeakingRate = $speakingRate } catch {}
+        $op = $synth.SynthesizeTextToStreamAsync($env:FINNY_TTS_TEXT)
+        $task = $asTaskGeneric.MakeGenericMethod([Windows.Media.SpeechSynthesis.SpeechSynthesisStream]).Invoke($null, @($op))
+        $stream = $task.GetAwaiter().GetResult()
+        $size = [uint32]$stream.Size
+        if ($size -gt 44) {
+            $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0))
+            $loadOp = $reader.LoadAsync($size)
+            $loadTask = $asTaskGeneric.MakeGenericMethod([uint32]).Invoke($null, @($loadOp))
+            $null = $loadTask.GetAwaiter().GetResult()
+            $bytes = New-Object byte[] $size
+            $reader.ReadBytes($bytes)
+            [System.IO.File]::WriteAllBytes($env:FINNY_TTS_OUT, $bytes)
+            $reader.Dispose()
+            $done = $true
+        }
+        $stream.Dispose()
+    } finally {
+        $synth.Dispose()
     }
-    $rate = [int]$env:FINNY_TTS_RATE
-    if ($rate -lt -10) { $rate = -10 }
-    if ($rate -gt 10) { $rate = 10 }
-    $s.Rate = $rate
-    $s.SetOutputToWaveFile($env:FINNY_TTS_OUT)
-    $s.Speak($env:FINNY_TTS_TEXT)
-} finally {
-    $s.Dispose()
+} catch {
+    $done = $false
+}
+if (-not $done) {
+    Add-Type -AssemblyName System.Speech
+    $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+    try {
+        $gender = if ($env:FINNY_TTS_GENDER -eq 'Male') {
+            [System.Speech.Synthesis.VoiceGender]::Male
+        } else {
+            [System.Speech.Synthesis.VoiceGender]::Female
+        }
+        try {
+            $s.SelectVoiceByHints($gender, [System.Speech.Synthesis.VoiceAge]::NotSet, 0, [System.Globalization.CultureInfo]::GetCultureInfo('zh-CN'))
+        } catch {
+            try { $s.SelectVoiceByHints($gender) } catch {}
+        }
+        $rate = [int]$env:FINNY_TTS_RATE
+        if ($rate -lt -10) { $rate = -10 }
+        if ($rate -gt 10) { $rate = 10 }
+        $s.Rate = $rate
+        $s.SetOutputToWaveFile($env:FINNY_TTS_OUT)
+        $s.Speak($env:FINNY_TTS_TEXT)
+    } finally {
+        $s.Dispose()
+    }
 }
 "#;
 
@@ -669,61 +1259,74 @@ pub struct CustomHttpTts {
     pub timeout: Duration,
 }
 
+fn env_nonempty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 impl CustomHttpTts {
     pub fn from_settings(settings: &CompanionSettings) -> Option<Self> {
-        let url = settings.custom_tts_url.as_deref()?.trim();
-        if url.is_empty() {
-            return None;
-        }
+        let url = settings
+            .custom_tts_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| env_nonempty("FINNY_TTS_URL"))?;
         let model = settings
             .custom_tts_model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("tts-1")
-            .to_string();
+            .map(ToOwned::to_owned)
+            .or_else(|| env_nonempty("FINNY_TTS_MODEL"))
+            .unwrap_or_else(|| "tts-1".to_string());
         let api_key = settings
             .custom_tts_key
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+            .map(ToOwned::to_owned)
+            .or_else(|| env_nonempty("FINNY_TTS_KEY"));
         let voice_override = settings
             .custom_tts_voice
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+            .map(ToOwned::to_owned)
+            .or_else(|| env_nonempty("FINNY_TTS_VOICE"));
 
         Some(Self {
-            url: url.to_string(),
+            url,
             api_key,
             model,
             voice_override,
-            timeout: Duration::from_millis(5000),
+            timeout: Duration::from_millis(8000),
         })
     }
 }
 
-struct ParsedHttpUrl {
-    https: bool,
-    host: String,
-    host_header: String,
-    port: u16,
-    path_and_query: String,
+pub(crate) struct ParsedHttpUrl {
+    pub(crate) https: bool,
+    pub(crate) host: String,
+    pub(crate) host_header: String,
+    pub(crate) port: u16,
+    pub(crate) path_and_query: String,
 }
 
-fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
+pub(crate) fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
     let trimmed = url.trim();
     if trimmed.contains(['\r', '\n']) {
-        return Err("custom TTS URL contains invalid control characters".into());
+        return Err("custom URL contains invalid control characters".into());
     }
     let (https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = trimmed.strip_prefix("http://") {
         (false, r)
     } else {
-        return Err(format!("custom TTS URL must start with http:// or https://: {trimmed}"));
+        return Err(format!("custom URL must start with http:// or https://: {trimmed}"));
     };
 
     let (authority, path_and_query) = match rest.find(['/', '?']) {
@@ -732,14 +1335,14 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
         None => (rest, "/".to_string()),
     };
     if authority.is_empty() {
-        return Err("custom TTS URL missing host".into());
+        return Err("custom URL missing host".into());
     }
 
     let default_port = if https { 443 } else { 80 };
     let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
         let close = after_open
             .find(']')
-            .ok_or_else(|| "invalid IPv6 host in custom TTS URL".to_string())?;
+            .ok_or_else(|| "invalid IPv6 host in custom URL".to_string())?;
         let host = after_open[..close].to_string();
         let rem = &after_open[close + 1..];
         let port = if let Some(p) = rem.strip_prefix(':') {
@@ -747,7 +1350,7 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
         } else if rem.is_empty() {
             default_port
         } else {
-            return Err("invalid authority in custom TTS URL".into());
+            return Err("invalid authority in custom URL".into());
         };
         (host, port)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
@@ -758,7 +1361,7 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
     };
 
     if host.is_empty() {
-        return Err("custom TTS URL host is empty".into());
+        return Err("custom URL host is empty".into());
     }
 
     let host_header = if port == default_port {
@@ -772,7 +1375,7 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
     Ok(ParsedHttpUrl { https, host, host_header, port, path_and_query })
 }
 
-fn read_bounded<R: Read>(reader: &mut R, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded<R: Read>(reader: &mut R, limit: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -800,7 +1403,7 @@ fn read_bounded<R: Read>(reader: &mut R, limit: usize) -> Result<Vec<u8>, String
     Ok(out)
 }
 
-fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
         let Some(crlf) = body.windows(2).position(|w| w == b"\r\n") else {
@@ -833,6 +1436,58 @@ fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Execute an HTTP/HTTPS request and return `(status_code, decoded_body)`.
+pub(crate) fn send_http_request(
+    parsed: &ParsedHttpUrl,
+    req_buf: &[u8],
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    let tcp = connect_tcp_with_timeout(&parsed.host, parsed.port, timeout)?;
+    let raw_response = if parsed.https {
+        let tls = tls_config()?;
+        let server_name = ServerName::try_from(parsed.host.clone())
+            .map_err(|e| format!("invalid TLS host: {e}"))?;
+        let conn =
+            ClientConnection::new(tls, server_name).map_err(|e| format!("TLS init failed: {e}"))?;
+        let mut stream = StreamOwned::new(conn, tcp);
+        stream
+            .write_all(req_buf)
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("HTTPS write failed: {e}"))?;
+        read_bounded(&mut stream, MAX_HTTP_RESPONSE_BYTES)?
+    } else {
+        let mut stream = tcp;
+        stream
+            .write_all(req_buf)
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("HTTP write failed: {e}"))?;
+        read_bounded(&mut stream, MAX_HTTP_RESPONSE_BYTES)?
+    };
+
+    let header_end = raw_response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "HTTP response missing header terminator".to_string())?;
+    let head_str = String::from_utf8_lossy(&raw_response[..header_end]);
+    let status_line = head_str.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
+
+    let is_chunked = head_str.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+
+    let payload = &raw_response[header_end + 4..];
+    let body = if is_chunked { decode_chunked_body(payload)? } else { payload.to_vec() };
+    Ok((status_code, body))
+}
+
 impl TtsBackend for CustomHttpTts {
     fn name(&self) -> &'static str {
         "custom_http"
@@ -859,7 +1514,7 @@ impl TtsBackend for CustomHttpTts {
              Host: {}\r\n\
              Content-Type: application/json\r\n\
              Content-Length: {}\r\n\
-             Accept: audio/wav, application/octet-stream\r\n\
+             Accept: audio/wav, audio/mpeg, application/octet-stream\r\n\
              Connection: close\r\n",
             parsed.path_and_query,
             parsed.host_header,
@@ -876,70 +1531,24 @@ impl TtsBackend for CustomHttpTts {
         req_buf.extend_from_slice(req_head.as_bytes());
         req_buf.extend_from_slice(&body);
 
-        let tcp = connect_tcp_with_timeout(&parsed.host, parsed.port, self.timeout)?;
-        let raw_response = if parsed.https {
-            let tls = tls_config()?;
-            let server_name = ServerName::try_from(parsed.host.clone())
-                .map_err(|e| format!("invalid TLS host: {e}"))?;
-            let conn = ClientConnection::new(tls, server_name)
-                .map_err(|e| format!("TLS init failed: {e}"))?;
-            let mut stream = StreamOwned::new(conn, tcp);
-            stream
-                .write_all(&req_buf)
-                .and_then(|()| stream.flush())
-                .map_err(|e| format!("custom TTS HTTPS write failed: {e}"))?;
-            read_bounded(&mut stream, MAX_HTTP_RESPONSE_BYTES)?
-        } else {
-            let mut stream = tcp;
-            stream
-                .write_all(&req_buf)
-                .and_then(|()| stream.flush())
-                .map_err(|e| format!("custom TTS HTTP write failed: {e}"))?;
-            read_bounded(&mut stream, MAX_HTTP_RESPONSE_BYTES)?
-        };
-
-        let header_end = raw_response
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "custom TTS response missing HTTP header terminator".to_string())?;
-        let head_str = String::from_utf8_lossy(&raw_response[..header_end]);
-        let status_line = head_str.lines().next().unwrap_or("");
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
+        let (status_code, audio_bytes) = send_http_request(&parsed, &req_buf, self.timeout)?;
         if !(200..300).contains(&status_code) {
             return Err(format!("custom TTS HTTP error {status_code}"));
         }
 
-        let is_chunked = head_str.lines().skip(1).any(|line| {
-            line.split_once(':').is_some_and(|(k, v)| {
-                k.trim().eq_ignore_ascii_case("transfer-encoding")
-                    && v.to_ascii_lowercase().contains("chunked")
-            })
-        });
-
-        let payload = &raw_response[header_end + 4..];
-        let mut wav_bytes = if is_chunked {
-            decode_chunked_body(payload)?
-        } else {
-            payload.to_vec()
-        };
-
-        normalize_streaming_wav(&mut wav_bytes);
-        parse_wav_pcm(&wav_bytes)
+        decode_audio_bytes(&audio_bytes)
     }
 }
 
-/// Ordered fallback chain: Custom HTTP (if configured) -> Edge Neural -> Windows SAPI5.
+/// Ordered fallback chain: Custom HTTP (if configured) -> Edge Neural -> Windows WinRT/SAPI5.
 pub struct FallbackTts {
     backends: Vec<Arc<dyn TtsBackend>>,
+    last_active: Mutex<Option<&'static str>>,
 }
 
 impl FallbackTts {
     pub fn new(backends: Vec<Arc<dyn TtsBackend>>) -> Self {
-        Self { backends }
+        Self { backends, last_active: Mutex::new(None) }
     }
 
     pub fn from_settings(settings: &CompanionSettings) -> Self {
@@ -949,7 +1558,7 @@ impl FallbackTts {
         }
         backends.push(Arc::new(EdgeTts::default()));
         backends.push(Arc::new(SapiTts));
-        Self { backends }
+        Self::new(backends)
     }
 }
 
@@ -966,9 +1575,24 @@ impl TtsBackend for FallbackTts {
             return Err("no TTS backends configured".into());
         }
         let mut errors = Vec::new();
-        for backend in &self.backends {
+        for (idx, backend) in self.backends.iter().enumerate() {
             match backend.synthesize(text, persona) {
-                Ok(clip) if !clip.is_empty() => return Ok(clip),
+                Ok(clip) if !clip.is_empty() => {
+                    let mut last = self.last_active.lock().unwrap_or_else(|e| e.into_inner());
+                    if *last != Some(backend.name()) {
+                        if idx > 0 && !errors.is_empty() {
+                            eprintln!(
+                                "[finny-tts] primary TTS failed ({}); switched to {}",
+                                errors.join("; "),
+                                backend.name()
+                            );
+                        } else {
+                            eprintln!("[finny-tts] active backend: {}", backend.name());
+                        }
+                        *last = Some(backend.name());
+                    }
+                    return Ok(clip);
+                }
                 Ok(_) => errors.push(format!("{}: returned empty audio clip", backend.name())),
                 Err(err) => errors.push(format!("{}: {err}", backend.name())),
             }
@@ -1278,5 +1902,78 @@ mod tests {
         let big_frame = build_edge_binary_frame("Path:audio\r\n", &[0u8; 100]);
         let err = acc.push_binary(&big_frame).expect_err("oversized stream must fail");
         assert!(err.contains("maximum allowed size"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_edge_js_timestamp_and_http_date_roundtrip() {
+        // 1970-01-01 00:00:00 UTC was Thursday.
+        assert_eq!(
+            format_edge_js_timestamp(0),
+            "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)"
+        );
+        // 2026-12-27 11:17:00 UTC is Sunday.
+        let ts = parse_http_date_unix("Sun, 27 Dec 2026 11:17:00 GMT").expect("valid HTTP date");
+        assert_eq!(
+            format_edge_js_timestamp(ts),
+            "Sun Dec 27 2026 11:17:00 GMT+0000 (Coordinated Universal Time)"
+        );
+        assert!(parse_http_date_unix("not-a-date").is_none());
+    }
+
+    #[test]
+    fn test_mp3_header_parser_mpeg2_24khz_and_id3_skip() {
+        // MPEG-2 (version=0b10), Layer III (0b01), no CRC (1): 0xFF 0xF3
+        // Bitrate idx=6 (48 kbps for MPEG2 L3 -> 0x60), SR idx=1 (24000 Hz -> 0x04): 0x64
+        // Mono (channel_mode=0b11 -> 0xC0): 0xC0
+        let frame_hdr = [0xFF, 0xF3, 0x64, 0xC0, 0x00, 0x00];
+        let info = parse_mp3_header(&frame_hdr).expect("MPEG2 24kHz 48kbps mono should parse");
+        assert_eq!(info.data_offset, 0);
+        assert_eq!(info.sample_rate, 24_000);
+        assert_eq!(info.channels, 1);
+        assert_eq!(info.bitrate_bps, 48_000);
+        assert_eq!(info.block_size, 144);
+
+        // Prepend a 15-byte ID3v2 header (10-byte header + 5-byte payload).
+        let mut with_id3 = vec![b'I', b'D', b'3', 4, 0, 0, 0, 0, 0, 5, 1, 2, 3, 4, 5];
+        with_id3.extend_from_slice(&frame_hdr);
+        let info2 = parse_mp3_header(&with_id3).expect("ID3v2-prefixed MP3 should parse");
+        assert_eq!(info2.data_offset, 15);
+        assert_eq!(info2.sample_rate, 24_000);
+
+        // MPEG-1 (version=0b11), Layer III (0b01), no CRC: 0xFF 0xFB
+        // Bitrate idx=9 (128 kbps -> 0x90), SR idx=0 (44100 Hz -> 0x00): 0x90
+        // Joint stereo (0b01 -> 0x40): 0x40
+        let mpeg1_hdr = [0xFF, 0xFB, 0x90, 0x40];
+        let info3 = parse_mp3_header(&mpeg1_hdr).expect("MPEG1 44.1kHz 128kbps stereo should parse");
+        assert_eq!(info3.sample_rate, 44_100);
+        assert_eq!(info3.channels, 2);
+        assert_eq!(info3.bitrate_bps, 128_000);
+        assert_eq!(info3.block_size, 417);
+
+        assert!(parse_mp3_header(b"random non-mp3 bytes").is_err());
+    }
+
+    #[test]
+    fn test_edge_endpoint_url_uses_expected_auth_param() {
+        let primary = EdgeTts::build_endpoint_url(
+            EDGE_PRIMARY_WSS,
+            true,
+            "ABCDEF",
+            SEC_MS_GEC_VERSION,
+            "1234",
+        );
+        assert!(primary.contains("api.msedgeservices.com"));
+        assert!(primary.contains("Ocp-Apim-Subscription-Key="));
+        assert!(!primary.contains("TrustedClientToken="));
+
+        let fallback = EdgeTts::build_endpoint_url(
+            EDGE_FALLBACK_WSS,
+            false,
+            "ABCDEF",
+            SEC_MS_GEC_VERSION,
+            "1234",
+        );
+        assert!(fallback.contains("speech.platform.bing.com"));
+        assert!(fallback.contains("TrustedClientToken="));
     }
 }

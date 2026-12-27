@@ -125,6 +125,8 @@ pub fn build_parser_for(data: &Path) -> Parser {
         .choices(&["aura", "sparkle", "cyber", "flame", "minimal"])
         .help("desktop pet visual effect preset (aura, sparkle, cyber, flame, minimal)");
     so.arg(&["--no-pet"]).store_true().help("disable Finny floating desktop pet mode");
+    so.arg(&["--fast-partial"]).store_true().help("act on partial ASR transcripts before finishing the sentence");
+    so.arg(&["--jpeg"]).store_true().help("use compressed JPEG screenshots instead of crisp PNG");
 
     let gp = ap.command("login", "pick the model and give what it needs: your ChatGPT plan (Plus or Pro, signed in \
                                   in the browser), an API with your key, or your own server; kalino starts with it");
@@ -441,6 +443,8 @@ pub fn asked(ns: &Namespace) -> Asked {
         timeout: real(ns, "timeout", s.timeout), stream_acts: on(ns, "stream_acts", s.stream_acts),
         blind: on(ns, "blind", s.blind), act_most: number(ns, "act_most", s.act_most).max(1),
         // [finny hook]
+        wait_final: s.wait_final && !ns.get("fast_partial").is_some_and(Value::flag),
+        jpeg: s.jpeg || ns.get("jpeg").is_some_and(Value::flag),
         hand_stop: ns.get("hand_stop").is_some_and(Value::flag),
         no_tts: ns.get("no_tts").is_some_and(Value::flag),
         companion_voice: text(ns, "companion_voice", &s.companion_voice),

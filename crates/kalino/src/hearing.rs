@@ -606,11 +606,75 @@ pub fn load(threads: usize, coming: &Coming, wanted: &Wanted) -> Result<Arc<Ears
     still()?;
     let model = Arc::new(Qwen3Asr::load(threads).map_err(|why| did_not_start(&why))?);
     still()?;
+    // [finny hook] optional Cloud ASR (e.g. SiliconFlow SenseVoiceSmall / OpenAI Whisper) with local fallback
+    let cloud_asr = {
+        let settings = kalino_companion::CompanionSettings::load(&kalino_companion::default_path());
+        let client = kalino_companion::CloudAsrClient::from_settings(&settings).map(Arc::new);
+        if let Some(ref c) = client {
+            eprintln!("[finny-asr] cloud ASR enabled: {} ({})", c.model, c.url);
+        }
+        client
+    };
     let recognizer: Recognizer = Box::new(move |context, language| {
-        Ok(Arc::new(Spoken::new(model.clone(), context, language)?) as Arc<dyn Take>)
+        let local = Arc::new(Spoken::new(model.clone(), context, language)?);
+        if let Some(ref cloud) = cloud_asr {
+            Ok(Arc::new(HybridTake {
+                cloud: Arc::clone(cloud),
+                local,
+                prompt: context.to_string(),
+                pcm: Mutex::new(Vec::new()),
+            }) as Arc<dyn Take>)
+        } else {
+            Ok(local as Arc<dyn Take>)
+        }
     });
     let judges = Box::new(move || Box::new(LocalJudge::new(listener.clone())) as Box<dyn Judge>);
     Ok(Arc::new(Ears { recognizer: Some(recognizer), judges }))
+}
+
+// [finny hook] Hybrid ASR utterance: buffers PCM for high-accuracy cloud final decode,
+// falling back seamlessly to local Qwen3-ASR if cloud is unreachable or errors.
+#[cfg(not(feature = "stand-in-ears"))]
+struct HybridTake {
+    cloud: Arc<kalino_companion::CloudAsrClient>,
+    local: Arc<kalino_voice::asr::Spoken>,
+    prompt: String,
+    pcm: Mutex<Vec<u8>>,
+}
+
+#[cfg(not(feature = "stand-in-ears"))]
+impl kalino_voice::gateway::Take for HybridTake {
+    fn add(&self, pcm: &[u8]) {
+        self.local.add(pcm);
+        let mut buf = self.pcm.lock().unwrap_or_else(|e| e.into_inner());
+        // Cap buffered PCM at ~60s (1.92 MB) to bound memory for long utterances.
+        if buf.len().saturating_add(pcm.len()) <= 60 * 16_000 * 2 {
+            buf.extend_from_slice(pcm);
+        }
+    }
+
+    fn due(&self) -> bool {
+        false
+    }
+
+    fn cancel(&self, n: u64) {
+        self.local.cancel(n);
+    }
+
+    fn decode(&self, n: u64, last: bool) -> Result<String, kalino_voice::asr::Failed> {
+        if !last {
+            return Ok(String::new());
+        }
+        let audio = self.pcm.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match self.cloud.transcribe(&audio, &self.prompt) {
+            Ok(text) if !text.trim().is_empty() => Ok(text),
+            Ok(_) => self.local.decode(n, true),
+            Err(err) => {
+                eprintln!("[finny-asr] cloud ASR failed ({err}); falling back to local Qwen3-ASR");
+                self.local.decode(n, true)
+            }
+        }
+    }
 }
 
 /// The stand-ins take as long to load as KALINO_TEST_EARS_LOAD says (seconds; none when not set), as real ears take a

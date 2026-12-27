@@ -15,9 +15,10 @@ use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPRO
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GetWindowRect, WindowFromPoint, GA_ROOT};
 
-const CALL_MS: u32 = 250;                                   // what an app is given to answer one call
-const READ: Duration = Duration::from_millis(400);          // and what reading the controls at a point may take in all
-const WAIT: Duration = Duration::from_millis(700);          // a click waits no longer than this for either
+// [finny hook] allow complex Electron/browser/chat apps enough time to answer UIA control trees
+const CALL_MS: u32 = 450;                                   // what an app is given to answer one call
+const READ: Duration = Duration::from_millis(750);          // and what reading the controls at a point may take in all
+const WAIT: Duration = Duration::from_millis(1100);         // a click waits no longer than this for either
 const START: Duration = Duration::from_secs(5);
 const LONGEST: usize = 200;                                 // characters of a name
 

@@ -2,6 +2,7 @@
 //! read-only progress snapshot, zero-latency / side-channel speech router,
 //! dual-engine TTS, and interruptible audio player.
 
+pub mod asr;
 pub mod persona;
 pub mod player;
 pub mod router;
@@ -9,16 +10,21 @@ pub mod snapshot;
 pub mod store;
 pub mod tts;
 
+pub use asr::{encode_wav_pcm, strip_asr_tags, CloudAsrClient};
 pub use persona::{EffectId, OutfitId, VoicePersona, VoiceSpec};
-pub use player::{default_audio_sink, AudioSink, SpeakEvent, SpeakingCallback, SpeechPlayer};
+pub use player::{
+    default_audio_sink, text_resembles_spoken, AudioSink, SpeakEvent, SpeakingCallback,
+    SpeechPlayer,
+};
 pub use router::{
     build_side_prompt, match_local_command, parse_side_reply, LocalCommand, SideRoute,
 };
 pub use snapshot::{ProgressSnapshot, SnapshotBox};
 pub use store::{default_path, CompanionSettings};
 pub use tts::{
-    build_edge_ssml, parse_wav_pcm, sec_ms_gec, AudioClip, CustomHttpTts, EdgeTts, FallbackTts,
-    SapiTts, TtsBackend, TtsEngine,
+    build_edge_ssml, decode_audio_bytes, format_edge_js_timestamp, parse_http_date_unix,
+    parse_mp3_header, parse_wav_pcm, sec_ms_gec, AudioClip, CustomHttpTts, EdgeTts, FallbackTts,
+    Mp3HeaderInfo, SapiTts, TtsBackend, TtsEngine,
 };
 
 use std::io;
@@ -165,6 +171,11 @@ impl CompanionRuntime {
     /// Instantly cancel any in-flight synthesis or active playback.
     pub fn cancel_speech(&self) {
         self.player.cancel();
+    }
+
+    /// Returns true if `heard` strongly resembles Finny's own currently playing or just-ended TTS.
+    pub fn is_likely_self_echo(&self, heard: &str, tail_ms: u64) -> bool {
+        self.player.is_likely_self_echo(heard, tail_ms)
     }
 
     /// Register or replace the callback notified on speaking state transitions.
