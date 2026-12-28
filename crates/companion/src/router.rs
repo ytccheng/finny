@@ -17,6 +17,7 @@ pub enum LocalCommand {
     Screenshot,
     StartRecord,
     StopRecord,
+    CycleVoice,
 }
 
 /// Classification outcome from the mid-task side-channel LLM router.
@@ -647,6 +648,56 @@ fn match_screenshot(lower: &str, bare: &str) -> Option<LocalCommand> {
     None
 }
 
+fn match_cycle_voice(lower: &str, bare: &str) -> bool {
+    // Do not hijack video/audio/file editing desktop tasks.
+    const EXTERNAL_MEDIA_ZH: &[&str] = &[
+        "剪映", "视频", "文件", "音乐", "录音", "配乐", "音频", "微信", "发给", "播放", "下载",
+    ];
+    const EXTERNAL_MEDIA_EN: &[&str] = &["video", "audio file", "music", "song", "record", "clip"];
+    if contains_any(bare, EXTERNAL_MEDIA_ZH) || contains_any(lower, EXTERNAL_MEDIA_EN) {
+        return false;
+    }
+
+    // Explicit generic voice-switch or "sound more human / less robotic" feedback about Finny itself
+    const CYCLE_ZH: &[&str] = &[
+        "换个声音",
+        "换一个声音",
+        "换一种声音",
+        "换个音色",
+        "换一种音色",
+        "换个声线",
+        "换个语音",
+        "换个配音",
+        "换个好听的声音",
+        "换个正常的声音",
+        "换个自然的声音",
+        "声音像机器",
+        "声音太机械",
+        "机器的声音",
+        "机器人声音",
+        "机器声",
+        "机器味",
+        "太机械了",
+        "像人一点",
+        "像真人一点",
+        "正常一点的声音",
+        "自然一点的声音",
+        "声音不好听",
+        "声音太难听",
+        "别用机器声",
+    ];
+    const CYCLE_EN: &[&str] = &[
+        "change voice",
+        "switch voice",
+        "next voice",
+        "another voice",
+        "sound more human",
+        "sound more natural",
+        "less robotic",
+    ];
+    contains_any(bare, CYCLE_ZH) || contains_any(lower, CYCLE_EN)
+}
+
 /// Match zero-latency stop phrases and local companion control commands.
 /// Respects Chinese and English negations such as `"别停"` and `"don't stop"`.
 pub fn match_local_command(text: &str) -> Option<LocalCommand> {
@@ -679,6 +730,9 @@ pub fn match_local_command(text: &str) -> Option<LocalCommand> {
     }
     if let Some(voice) = match_voice(&lower, &bare) {
         return Some(LocalCommand::SetVoice(voice));
+    }
+    if match_cycle_voice(&lower, &bare) {
+        return Some(LocalCommand::CycleVoice);
     }
     if let Some(outfit) = match_outfit(&lower, &bare) {
         return Some(LocalCommand::SetOutfit(outfit));
@@ -1072,5 +1126,17 @@ mod tests {
         assert_eq!(match_local_command("don't record"), None);
         assert_eq!(match_local_command("把刚才的录屏发给同事"), None);
         assert_eq!(match_local_command("打开录屏文件夹"), None);
+
+        // Generic voice complaints / voice cycling must stay local and never launch desktop automation
+        assert_eq!(
+            match_local_command("你讲话的是机器的声音，把它变成正常的像人一点"),
+            Some(LocalCommand::CycleVoice)
+        );
+        assert_eq!(match_local_command("换个声音"), Some(LocalCommand::CycleVoice));
+        assert_eq!(match_local_command("声音太机械了，换个自然一点的声音"), Some(LocalCommand::CycleVoice));
+        assert_eq!(match_local_command("sound more human"), Some(LocalCommand::CycleVoice));
+        // Video/audio editing tasks must NOT be hijacked by CycleVoice
+        assert_eq!(match_local_command("在剪映里给视频换个声音"), None);
+        assert_eq!(match_local_command("给这个音频文件换个配音"), None);
     }
 }

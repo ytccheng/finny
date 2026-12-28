@@ -961,6 +961,19 @@ impl Shared {
     }
 
     // [finny hook]
+    /// Cycle to the next natural neural voice persona without invoking desktop automation.
+    pub fn cycle_voice(&self) {
+        let Some(c) = &self.companion else { return };
+        let next = c.settings().voice.next();
+        if let Err(e) = c.set_voice(next) {
+            self.log(Who::RUNTIME, &format!("companion cycle_voice failed: {e}"), false, &[]);
+        }
+        let ack = format!("好哒，已经换成{}啦，现在听起来更自然了吗？", next.label());
+        self.push_pet(json!({"pet_voice": next.id(), "pet_text": ack}));
+        c.speak_with(ack, next);
+    }
+
+    // [finny hook]
     /// Switch and persist the desktop pet outfit without interrupting the active task.
     pub fn set_outfit(&self, id: &str) {
         let Some(c) = &self.companion else { return };
@@ -3327,6 +3340,7 @@ impl Live {
                             LocalCommand::Screenshot => self.s.take_screenshot(),
                             LocalCommand::StartRecord => self.s.control_record("start"),
                             LocalCommand::StopRecord => self.s.control_record("stop"),
+                            LocalCommand::CycleVoice => self.s.cycle_voice(),
                             LocalCommand::Stop => unreachable!(),
                         }
                     }

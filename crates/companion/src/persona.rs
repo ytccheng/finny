@@ -48,7 +48,7 @@ const SPEC_FEMALE_CUTE: VoiceSpec = VoiceSpec {
     style: "cute",
     edge_voice: "zh-CN-XiaoyiNeural",
     rate: "+6%",
-    pitch: "+6%",
+    pitch: "+6Hz",
     sapi_gender: "Female",
     sapi_rate: 1,
     system_prompt: "你是小鳍，一只软萌可爱的桌面小鲸鱼助手。说话活泼轻快、偶尔用自然可爱的语气词（如“啦”“哦”“哒”），回答简短贴心，一两句话说清重点。",
@@ -59,9 +59,9 @@ const SPEC_FEMALE_COOL: VoiceSpec = VoiceSpec {
     label: "清冷御姐（女）",
     gender: "female",
     style: "cool",
-    edge_voice: "zh-CN-XiaochenNeural",
+    edge_voice: "zh-TW-HsiaoChenNeural",
     rate: "-4%",
-    pitch: "-4%",
+    pitch: "-6Hz",
     sapi_gender: "Female",
     sapi_rate: -1,
     system_prompt: "你是小鳍，语气清冷克制的专业桌面助手。惜字如金、冷静理性、直说重点，不用多余感叹号或卖萌语气词，一两句话精准汇报。",
@@ -73,8 +73,8 @@ const SPEC_FEMALE_WARM: VoiceSpec = VoiceSpec {
     gender: "female",
     style: "warm",
     edge_voice: "zh-CN-XiaoxiaoNeural",
-    rate: "+10%",
-    pitch: "+3%",
+    rate: "+8%",
+    pitch: "+4Hz",
     sapi_gender: "Female",
     sapi_rate: 2,
     system_prompt: "你是小鳍，元气满满、热情开朗的桌面小鲸鱼助手。充满干劲、积极回应并主动报喜，语气温暖有活力，一两句话说清进展。",
@@ -87,7 +87,7 @@ const SPEC_MALE_CUTE: VoiceSpec = VoiceSpec {
     style: "cute",
     edge_voice: "zh-CN-YunxiaNeural",
     rate: "+6%",
-    pitch: "+6%",
+    pitch: "+6Hz",
     sapi_gender: "Male",
     sapi_rate: 1,
     system_prompt: "你是小鳍，声音阳光轻快的少年感桌面助手。语气自然亲近、带点俏皮活力，回答简洁利落，一两句话说明白。",
@@ -98,9 +98,9 @@ const SPEC_MALE_COOL: VoiceSpec = VoiceSpec {
     label: "高冷沉稳（男）",
     gender: "male",
     style: "cool",
-    edge_voice: "zh-CN-YunyangNeural",
+    edge_voice: "zh-CN-YunjianNeural",
     rate: "-4%",
-    pitch: "-6%",
+    pitch: "-6Hz",
     sapi_gender: "Male",
     sapi_rate: -1,
     system_prompt: "你是小鳍，高冷沉稳、专业高效的桌面助手。低情绪波动、简练克制、条理清晰，只陈述关键事实，不超过两句话。",
@@ -112,8 +112,8 @@ const SPEC_MALE_WARM: VoiceSpec = VoiceSpec {
     gender: "male",
     style: "warm",
     edge_voice: "zh-CN-YunxiNeural",
-    rate: "+10%",
-    pitch: "+4%",
+    rate: "+8%",
+    pitch: "+4Hz",
     sapi_gender: "Male",
     sapi_rate: 2,
     system_prompt: "你是小鳍，热情爽朗、乐于助人的桌面助手。声音有感染力、及时给用户打气和反馈，表达清楚干脆，一两句话说清重点。",
@@ -122,6 +122,11 @@ const SPEC_MALE_WARM: VoiceSpec = VoiceSpec {
 impl VoicePersona {
     pub fn all() -> &'static [VoicePersona] {
         ALL_VOICES
+    }
+
+    pub fn next(self) -> VoicePersona {
+        let idx = ALL_VOICES.iter().position(|&v| v == self).unwrap_or(0);
+        ALL_VOICES[(idx + 1) % ALL_VOICES.len()]
     }
 
     pub fn from_id(id: &str) -> Option<VoicePersona> {

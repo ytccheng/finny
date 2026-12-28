@@ -8,7 +8,7 @@
 - **6 种人设语音（3 女 3 男 × 可爱 / 冷淡 / 热情）**：
   - 女声：`female_cute`（软萌可爱）/ `female_cool`（清冷御姐）/ `female_warm`（元气热情）
   - 男声：`male_cute`（阳光少年）/ `male_cool`（高冷沉稳）/ `male_warm`（热情开朗）
-  - 内置升级版 **Microsoft Edge Neural TTS**（最新 `api.msedgeservices.com` 神经语音 + 自动读取 Windows 系统代理/`HTTPS_PROXY` 隧道 + Windows 原生 `msacm32` MP3 解码）+ **纯进程内 Win32 COM SAPI5** 离线兜底（彻底零 PowerShell/CMD 弹窗）；并支持在 `companion.json` 中一键接入 **OpenAI 兼容 / 硅基流动 CosyVoice / 火山豆包** 等超拟真云端语音。
+  - 内置升级版 **Microsoft Edge Neural TTS（Sec-MS-GEC v2 协议）**（原生真人神经语音 + 自动读取 Windows 系统代理/`HTTPS_PROXY` 隧道 + Windows 原生 `msacm32` MP3 解码）+ **纯进程内 Win32 COM SAPI5** 离线兜底（彻底零 PowerShell/CMD 弹窗）；并支持在 `companion.json` 中一键接入 **OpenAI 兼容 / 硅基流动 CosyVoice / 火山豆包** 等超拟真云端语音。
 - **原生一键截屏 + 屏幕录制（零弹窗、零延迟、不打断任务）**：
   - **一键截屏**：语音说“截图 / 帮我截个图 / 截屏”，或在桌宠右键菜单点击「一键截图」，毫秒级原声 GDI 静默抓屏（桌宠自动隐身），自动无损 PNG 保存到 `桌面\Finny截图\` **并同步复制到剪贴板**（可直接 Ctrl+V 粘贴到微信/QQ/飞书），绝不再乱开 PowerShell、相机或文件夹。
   - **原生录屏**：语音说“开始录屏 / 停止录屏”，或点击桌宠右键菜单「开始录屏 / 停止录屏」，纯 Rust 后台录制标准 Motion-JPEG `.avi` 视频到 `桌面\Finny录屏\`，无需 ffmpeg 或第三方录屏软件，Windows 原生直接播放；说“停止录屏”不会误停正在执行的后台任务。
@@ -52,7 +52,7 @@ cargo build --release --manifest-path client/win/Cargo.toml --bin kalino-agent
 
 ### 3. 可选：接入高准确率云端语音识别（ASR）与超拟真云端配音（TTS）
 
-默认开箱即用、零 Key 免费。如果你想进一步提升中文口语识别率或换用自定义真人音色，可在配置文件 `%APPDATA%\kalino\companion.json`（或 Linux `~/.config/kalino/companion.json`）中添加以下可选字段（以硅基流动为例，也兼容 OpenAI / Groq 等任意 OpenAI 协议接口）：
+默认开箱即用、零 Key 免费。如果你想进一步提升中文口语识别率或换用自定义真人音色，可在配置文件 `%USERPROFILE%\.config\kalino\companion.json`（Linux/macOS 同为 `~/.config/kalino/companion.json`）中添加以下可选字段（以硅基流动为例，也兼容 OpenAI / Groq 等任意 OpenAI 协议接口）：
 
 ```json
 {

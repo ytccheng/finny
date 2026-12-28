@@ -19,12 +19,12 @@ use tungstenite::Message;
 
 /// Microsoft Edge ReadAloud trusted client token.
 pub const TRUSTED_CLIENT_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
-/// Sec-MS-GEC protocol version header/query value (aligned with Edge 159).
-pub const SEC_MS_GEC_VERSION: &str = "1-159.0.4402.55";
-const EDGE_PRIMARY_WSS: &str = "wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1";
-const EDGE_FALLBACK_WSS: &str = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1";
+/// Sec-MS-GEC v2 protocol version header/query value (aligned with rany2/edge-tts 7.4.3 / Edge 143).
+pub const SEC_MS_GEC_VERSION: &str = "2-143.0.3650.75";
+const EDGE_PRIMARY_WSS: &str = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1";
+const EDGE_FALLBACK_WSS: &str = "wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1";
 const EDGE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-    (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0";
+    (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0";
 const WIN_EPOCH_OFFSET_SECS: u64 = 11_644_473_600;
 const EDGE_OUTPUT_FORMAT: &str = "audio-24khz-48kbitrate-mono-mp3";
 const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -70,21 +70,296 @@ pub trait TtsBackend: Send + Sync {
     fn synthesize(&self, text: &str, persona: VoicePersona) -> Result<AudioClip, String>;
 }
 
-/// Compute the deterministic `Sec-MS-GEC` SHA-256 token for Microsoft Edge ReadAloud WS.
-///
-/// Converts `unix_secs` to Windows FILETIME ticks floored to a 5-minute (300s) boundary,
-/// hashes `"{ticks}{TRUSTED_CLIENT_TOKEN}"` with SHA-256, and returns 64 uppercase hex chars.
+/// Edge ReadAloud Sec-MS-GEC v2 DRM token generator (CS64 + custom-salted SHA-256).
+/// Matches `rany2/edge-tts` v7.4.3 `generate_sec_ms_gec_v2` bit-for-bit.
+mod edge_drm_v2 {
+    const SHA256_INITIAL: [u32; 8] = [
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+    ];
+    const SHA256_STATE: [u32; 8] = [
+        0xFD9FBEA2, 0x91243CE7, 0xBE499094, 0xCD2E1E0A,
+        0x6C006F49, 0x04BD35AB, 0xFEB0A7E4, 0x03EFFBD2,
+    ];
+    const SHA256_SCHEDULE: [u32; 14] = [
+        0xEB24BF9E, 0x1558691F, 0xA0C09EE2, 0x0CFA32BA,
+        0xA622EE8C, 0xD1DD9491, 0xC0DD25A0, 0xF9E70AB6,
+        0xF0C31573, 0x7058CE4E, 0x7188E606, 0x00E5AB33,
+        0xD258B060, 0x72766564,
+    ];
+    const SHA256_K: [u32; 64] = [
+        0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+        0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+        0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+        0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+        0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+        0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+        0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+        0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
+    ];
+    const SHA256_ADJUSTMENT: u32 = 0xC9DC06A7;
+    const SHA256_SIGMA0_ADJUSTMENT: u32 = 0x059C0B80;
+    const SHA256_SIGMA1_ADJUSTMENT: u32 = 0x000B92C0;
+
+    const CS64_COEFFICIENTS: [(u32, u32); 14] = [
+        (0xE82E91B1, 0xB32700D0),
+        (0x44DE24C6, 0x88DFF51D),
+        (0x3BEB65BC, 0x29514038),
+        (0xC89C5933, 0xB328CBDF),
+        (0x8D1EC211, 0xD405B4D5),
+        (0x314EF5D5, 0x26E55F3C),
+        (0xE92491B1, 0x607801C6),
+        (0xF0A5B9D5, 0x82B2C1FB),
+        (0x06064CF3, 0xFA51A3DA),
+        (0xDA79FA60, 0x207CC464),
+        (0xBED20560, 0x3C3C74F3),
+        (0x89F9C9F8, 0xD2D14B61),
+        (0x35FA38C6, 0xBB04A2C1),
+        (0xCB49E3C6, 0xC5626167),
+    ];
+    const CS64_FACTOR: u32 = 0x82893933;
+    const CS64_ADJUSTMENT0: u32 = 0xF2F90B1A;
+    const CS64_ADJUSTMENT1: u32 = 0x0B1A0000;
+
+    #[inline]
+    fn rol16(v: u32) -> u32 {
+        v.rotate_left(16)
+    }
+
+    #[inline]
+    fn sigma0(v: u32) -> u32 {
+        v.rotate_right(7) ^ v.rotate_right(18) ^ (v >> 3)
+    }
+
+    #[inline]
+    fn sigma1(v: u32) -> u32 {
+        v.rotate_right(17) ^ v.rotate_right(19) ^ (v >> 10)
+    }
+
+    fn sha256_rounds(state: [u32; 8], words: &[u32; 64], first_round: usize) -> [u32; 8] {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for idx in first_round..64 {
+            let k = if first_round == 14 && idx == 14 {
+                SHA256_ADJUSTMENT
+            } else {
+                SHA256_K[idx]
+            };
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = g ^ (e & (f ^ g));
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(words[idx]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) | (c & (a | b));
+            let t2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        [a, b, c, d, e, f, g, h]
+    }
+
+    fn expand_schedule(words: &mut [u32; 64], first_word: usize) {
+        for idx in first_word..64 {
+            words[idx] = sigma1(words[idx - 2])
+                .wrapping_add(words[idx - 7])
+                .wrapping_add(sigma0(words[idx - 15]))
+                .wrapping_add(words[idx - 16]);
+        }
+    }
+
+    fn sha256_init(head: &[u8]) -> [u32; 8] {
+        let mut words = [0u32; 64];
+        words[14] = ((head[0] as u32) << 16) | ((head[1] as u32) << 8) | (head[2] as u32);
+        words[15] = u32::from_be_bytes([head[3], head[4], head[5], head[6]]);
+        for idx in 16..30 {
+            let mut v = SHA256_SCHEDULE[idx - 16];
+            if idx >= 16 {
+                let s1 = if idx == 16 {
+                    sigma1(words[idx - 2]) ^ SHA256_SIGMA1_ADJUSTMENT
+                } else {
+                    sigma1(words[idx - 2])
+                };
+                v = v.wrapping_add(s1);
+            }
+            if idx >= 21 {
+                v = v.wrapping_add(words[idx - 7]);
+            }
+            if idx >= 29 {
+                let s0 = if idx == 29 {
+                    sigma0(words[idx - 15]) ^ SHA256_SIGMA0_ADJUSTMENT
+                } else {
+                    sigma0(words[idx - 15])
+                };
+                v = v.wrapping_add(s0);
+            }
+            words[idx] = v;
+        }
+        words[30] = sigma1(words[28])
+            .wrapping_add(words[23])
+            .wrapping_add(sigma0(words[15]))
+            .wrapping_add(words[14])
+            .wrapping_add(SHA256_ADJUSTMENT)
+            .wrapping_sub(SHA256_K[14]);
+        expand_schedule(&mut words, 31);
+        let working = sha256_rounds(SHA256_STATE, &words, 14);
+        let mut out = [0u32; 8];
+        for i in 0..8 {
+            out[i] = SHA256_INITIAL[i].wrapping_add(working[i]);
+        }
+        out
+    }
+
+    fn sha256_digest(data: &[u8]) -> [u8; 32] {
+        let total_len = 57usize + data.len();
+        let pad_zeros = (55usize.wrapping_sub(total_len)) % 64;
+        let mut padded = Vec::with_capacity(data.len() - 7 + 1 + pad_zeros + 8);
+        padded.extend_from_slice(&data[7..]);
+        padded.push(0x80);
+        padded.resize(padded.len() + pad_zeros, 0);
+        padded.extend_from_slice(&((total_len as u64) * 8).to_be_bytes());
+
+        let mut state = sha256_init(&data[..7]);
+        for block in padded.chunks_exact(64) {
+            let mut words = [0u32; 64];
+            for i in 0..16 {
+                words[i] = u32::from_be_bytes([
+                    block[i * 4],
+                    block[i * 4 + 1],
+                    block[i * 4 + 2],
+                    block[i * 4 + 3],
+                ]);
+            }
+            expand_schedule(&mut words, 16);
+            let working = sha256_rounds(state, &words, 0);
+            for i in 0..8 {
+                state[i] = state[i].wrapping_add(working[i]);
+            }
+        }
+        let mut out = [0u8; 32];
+        for i in 0..8 {
+            out[i * 4..i * 4 + 4].copy_from_slice(&state[i].to_be_bytes());
+        }
+        out
+    }
+
+    fn words_le4_even(data: &[u8]) -> Vec<u32> {
+        let mut buf = Vec::with_capacity(data.len() + 7);
+        buf.extend_from_slice(data);
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        let mut words: Vec<u32> = buf
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        if words.len() % 2 != 0 {
+            words.push(0);
+        }
+        words
+    }
+
+    fn cs64_digest(data: &[u8], digest: &[u8; 32]) -> (u32, u32) {
+        let key_a = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) | 1;
+        let key_b = u32::from_le_bytes([digest[4], digest[5], digest[6], digest[7]]) | 1;
+        let factors = [
+            key_a.wrapping_mul(CS64_FACTOR),
+            key_b.wrapping_mul(CS64_FACTOR),
+        ];
+
+        let mut terms = Vec::with_capacity(CS64_COEFFICIENTS.len() + data.len() / 4 + 4);
+        let mut offsets = Vec::with_capacity(CS64_COEFFICIENTS.len() + data.len() / 4 + 4);
+        for (i, &(coeff, off)) in CS64_COEFFICIENTS.iter().enumerate() {
+            terms.push(coeff.wrapping_mul(factors[i % 2]));
+            offsets.push(off);
+        }
+
+        let mut prefixed = Vec::with_capacity(1 + data.len());
+        prefixed.push(0);
+        prefixed.extend_from_slice(data);
+        for (i, word) in words_le4_even(&prefixed).into_iter().enumerate() {
+            let mut term = word.wrapping_mul(if i % 2 == 0 { key_a } else { key_b });
+            let mut offset = rol16(word).wrapping_mul(if i % 2 == 0 {
+                0xEF0569FB
+            } else {
+                0xC31713DB
+            });
+            if i == 0 {
+                term = term.wrapping_add(CS64_ADJUSTMENT0.wrapping_mul(factors[0]));
+                offset = offset.wrapping_add(CS64_ADJUSTMENT1);
+            }
+            terms.push(term);
+            offsets.push(offset);
+        }
+
+        let mut swap_acc: u32 = 0;
+        let mut swap_last: u32 = 0;
+        let mut state: u32 = 0;
+        let mut acc: u32 = 0;
+        for i in (0..terms.len()).step_by(2) {
+            let x = terms[i];
+            let y = terms[i + 1];
+
+            let t = rol16(offsets[i].wrapping_add(x));
+            let q = t.wrapping_mul(0x76F50F34);
+            swap_acc = swap_acc.wrapping_add(rol16(q).wrapping_mul(0xC3EFEA97).wrapping_add(q));
+
+            let t = rol16(offsets[i + 1].wrapping_add(y));
+            let q = t.wrapping_mul(0x1881CE3C);
+            swap_last = rol16(q).wrapping_mul(0x35BD1EC9).wrapping_add(q);
+            swap_acc = swap_acc.wrapping_add(swap_last);
+
+            state = state.wrapping_mul(key_a).wrapping_add(x);
+            state = rol16(state).wrapping_mul(0xCF98B111);
+            state = rol16(state).wrapping_mul(0x87085B9F);
+            state = rol16(state).wrapping_mul(0x12CEB96D);
+            state = rol16(state).wrapping_mul(0x257E1D83);
+            acc = acc.wrapping_add(state);
+
+            let t = state.wrapping_mul(key_b).wrapping_add(y);
+            let t = rol16(t).wrapping_mul(0xA27416F5);
+            let t = rol16(t).wrapping_mul(0xD38396FF);
+            state = rol16(rol16(t).wrapping_mul(0x7C932B89)).wrapping_mul(0xBFA49F69);
+            acc = acc.wrapping_add(state);
+        }
+        (swap_last ^ state, swap_acc ^ acc)
+    }
+
+    pub fn token(data: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let digest = sha256_digest(data);
+        let (c0, c1) = cs64_digest(data, &digest);
+        let mut cs_bytes = [0u8; 8];
+        cs_bytes[0..4].copy_from_slice(&c0.to_le_bytes());
+        cs_bytes[4..8].copy_from_slice(&c1.to_le_bytes());
+        let mut out = String::with_capacity(81);
+        for b in cs_bytes {
+            let _ = write!(&mut out, "{b:02X}");
+        }
+        out.push('-');
+        for b in digest {
+            let _ = write!(&mut out, "{b:02X}");
+        }
+        out
+    }
+}
+
+/// Compute the deterministic `Sec-MS-GEC` v2 DRM token (`<16 hex CS64>-<64 hex SHA256>`)
+/// for Microsoft Edge ReadAloud WS.
 pub fn sec_ms_gec(unix_secs: u64) -> String {
     let win_secs = unix_secs.saturating_add(WIN_EPOCH_OFFSET_SECS);
     let floored = win_secs - (win_secs % 300);
     let ticks = u128::from(floored) * 10_000_000;
     let payload = format!("{ticks}{TRUSTED_CLIENT_TOKEN}");
-    let digest = Sha256::digest(payload.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(&mut hex, "{byte:02X}");
-    }
-    hex
+    edge_drm_v2::token(payload.as_bytes())
 }
 
 /// Escape XML special characters and strip invalid XML 1.0 control characters.
@@ -105,16 +380,37 @@ fn escape_xml(text: &str) -> String {
     out
 }
 
-/// Build an XML-escaped SSML payload matching the voice persona's prosody spec.
+/// Format a short Edge voice name (e.g. `zh-CN-XiaoyiNeural`) into the canonical Edge ReadAloud
+/// SSML voice name (`Microsoft Server Speech Text to Speech Voice (zh-CN, XiaoyiNeural)`).
+pub fn format_edge_voice_name(short: &str) -> String {
+    if short.starts_with("Microsoft Server Speech Text to Speech Voice (") {
+        return short.to_string();
+    }
+    let parts: Vec<&str> = short.split('-').collect();
+    if parts.len() >= 3 {
+        let locale = format!("{}-{}", parts[0], parts[1]);
+        let rest = parts[2..].join("-");
+        if let Some((sub, name)) = rest.split_once('-') {
+            return format!(
+                "Microsoft Server Speech Text to Speech Voice ({locale}-{sub}, {name})"
+            );
+        }
+        return format!("Microsoft Server Speech Text to Speech Voice ({locale}, {rest})");
+    }
+    short.to_string()
+}
+
+/// Build an XML-escaped SSML payload matching the voice persona's prosody spec and Edge v2 protocol.
 pub fn build_edge_ssml(text: &str, persona: VoicePersona) -> String {
     let spec = persona.spec();
     let escaped = escape_xml(text);
+    let voice = format_edge_voice_name(spec.edge_voice);
     format!(
-        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'>\
-         <voice name='{}'>\
-         <prosody pitch='{}' rate='{}' volume='+0%'>{}</prosody>\
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>\
+         <voice name='{voice}'>\
+         <prosody pitch='{}' rate='{}' volume='+0%'>{escaped}</prosody>\
          </voice></speak>",
-        spec.edge_voice, spec.pitch, spec.rate, escaped
+        spec.pitch, spec.rate
     )
 }
 
@@ -1176,7 +1472,7 @@ impl EdgeTts {
                 ("Pragma", "no-cache"),
                 ("Cache-Control", "no-cache"),
                 ("User-Agent", EDGE_USER_AGENT),
-                ("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8"),
+                ("Accept-Language", "en-US,en;q=0.9"),
                 ("Cookie", muid_cookie.as_str()),
             ] {
                 let parsed = val
@@ -1212,8 +1508,8 @@ impl EdgeTts {
              Content-Type:application/json; charset=utf-8\r\n\
              Path:speech.config\r\n\r\n\
              {{\"context\":{{\"synthesis\":{{\"audio\":{{\"metadataoptions\":{{\
-             \"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"}},\
-             \"outputFormat\":\"{EDGE_OUTPUT_FORMAT}\"}}}}}}}}"
+             \"sentenceBoundaryEnabled\":\"true\",\"wordBoundaryEnabled\":\"false\"}},\
+             \"outputFormat\":\"{EDGE_OUTPUT_FORMAT}\"}}}}}}}}\r\n"
         );
         ws.send(Message::Text(speech_cfg.into()))
             .map_err(|e| (format!("Edge TTS send speech.config failed: {e}"), None))?;
@@ -1283,8 +1579,8 @@ impl TtsBackend for EdgeTts {
                 endpoints.push((trimmed_url.to_string(), use_sub_key));
             }
         }
-        endpoints.push((EDGE_PRIMARY_WSS.to_string(), true));
-        endpoints.push((EDGE_FALLBACK_WSS.to_string(), false));
+        endpoints.push((EDGE_PRIMARY_WSS.to_string(), false));
+        endpoints.push((EDGE_FALLBACK_WSS.to_string(), true));
 
         let mut errors = Vec::new();
         for (url, use_sub_key) in endpoints {
@@ -2113,7 +2409,10 @@ mod tests {
     fn test_edge_ssml_escapes_xml_and_sets_prosody() {
         let ssml = build_edge_ssml("1 < 2 & 3 > 0 \"ok\" 'hi'", VoicePersona::FemaleCute);
         let spec = VoicePersona::FemaleCute.spec();
-        assert!(ssml.contains(spec.edge_voice), "missing voice in {ssml}");
+        assert!(
+            ssml.contains("Microsoft Server Speech Text to Speech Voice (zh-CN, XiaoyiNeural)"),
+            "missing canonical voice in {ssml}"
+        );
         assert!(
             ssml.contains(&format!("rate='{}'", spec.rate))
                 || ssml.contains(&format!("rate=\"{}\"", spec.rate)),
@@ -2124,20 +2423,28 @@ mod tests {
                 || ssml.contains(&format!("pitch=\"{}\"", spec.pitch)),
             "missing pitch in {ssml}"
         );
+        assert!(spec.pitch.ends_with("Hz"), "Edge TTS pitch must use Hz unit: {}", spec.pitch);
         assert!(ssml.contains("1 &lt; 2 &amp; 3 &gt; 0"), "missing XML escaping in {ssml}");
         assert!(!ssml.contains("1 < 2"), "raw '<' leaked into SSML: {ssml}");
         assert!(!ssml.contains("2 & 3"), "raw '&' leaked into SSML: {ssml}");
     }
 
     #[test]
-    fn test_sec_ms_gec_token_is_64_hex_upper() {
-        let token = sec_ms_gec(1_700_000_000);
-        assert_eq!(token.len(), 64);
-        assert!(
-            token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')),
-            "token must be uppercase hex: {token}"
+    fn test_sec_ms_gec_v2_matches_reference_vectors() {
+        // Exact reference vectors from rany2/edge-tts 7.4.3 generate_sec_ms_gec_v2()
+        assert_eq!(
+            sec_ms_gec(0),
+            "52BC7A17B50DFEC9-28C4394775C8751CD2F6859C030C06DB1489ACAB3B3A7651831FC26895177ED6"
         );
-        // 1_700_000_000 + 11_644_473_600 = 13_344_473_600; 13_344_473_600 % 300 = 200.
+        let token = sec_ms_gec(1_700_000_000);
+        assert_eq!(
+            token,
+            "2CD23A2CA0B2595A-F3C846C370E05F9CC83ACC5F995C5F5D87A4D0F14CE8936A0F902E64099E38A2"
+        );
+        assert_eq!(
+            sec_ms_gec(1_798_456_200),
+            "BB0B7853D520E090-F5C264C0104A0FDAAFBCEBFC664F16E44131B281254308B05EFBF3EA4C3ABAE3"
+        );
         // Same 5-minute window: [1_699_999_800, 1_700_000_099].
         assert_eq!(token, sec_ms_gec(1_700_000_099));
         assert_ne!(token, sec_ms_gec(1_700_000_100));
@@ -2391,24 +2698,25 @@ mod tests {
     fn test_edge_endpoint_url_uses_expected_auth_param() {
         let primary = EdgeTts::build_endpoint_url(
             EDGE_PRIMARY_WSS,
-            true,
-            "ABCDEF",
-            SEC_MS_GEC_VERSION,
-            "1234",
-        );
-        assert!(primary.contains("api.msedgeservices.com"));
-        assert!(primary.contains("Ocp-Apim-Subscription-Key="));
-        assert!(!primary.contains("TrustedClientToken="));
-
-        let fallback = EdgeTts::build_endpoint_url(
-            EDGE_FALLBACK_WSS,
             false,
             "ABCDEF",
             SEC_MS_GEC_VERSION,
             "1234",
         );
-        assert!(fallback.contains("speech.platform.bing.com"));
-        assert!(fallback.contains("TrustedClientToken="));
+        assert!(primary.contains("speech.platform.bing.com"));
+        assert!(primary.contains("TrustedClientToken="));
+        assert!(primary.contains("Sec-MS-GEC-Version=2-"));
+        assert!(!primary.contains("Ocp-Apim-Subscription-Key="));
+
+        let fallback = EdgeTts::build_endpoint_url(
+            EDGE_FALLBACK_WSS,
+            true,
+            "ABCDEF",
+            SEC_MS_GEC_VERSION,
+            "1234",
+        );
+        assert!(fallback.contains("api.msedgeservices.com"));
+        assert!(fallback.contains("Ocp-Apim-Subscription-Key="));
     }
 
     #[test]
