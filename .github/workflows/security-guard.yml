@@ -1,0 +1,76 @@
+name: Repository Security Guard
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  supply-chain-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (with recent history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+
+      - name: Check for AI Hulud worm & unauthorized IDE auto-exec configs
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+
+          echo "==> [1/4] Checking for known AI Hulud / IDE auto-execution IOC paths..."
+          ioc_hits=$(git ls-files | grep -E '(^|/)(setup\.js|setup\.mdc)$|^\.(claude|gemini|cursor|vscode)/' || true)
+          if [ -n "$ioc_hits" ]; then
+            echo "::error::Suspicious IDE/Agent auto-execution or setup files detected:"
+            echo "$ioc_hits"
+            failed=1
+          else
+            echo "OK: No suspicious IDE/Agent config or setup.js files found."
+          fi
+
+          echo "==> [2/4] Checking for unexpected large tracked files (> 1 MB)..."
+          large_hits=$(git ls-files -z | xargs -0 -r stat -c '%s %n' | awk '$1 > 1048576 {print $1 " bytes  " $2}' || true)
+          if [ -n "$large_hits" ]; then
+            echo "::error::Unexpected tracked file(s) larger than 1 MB detected (possible obfuscated payload):"
+            echo "$large_hits"
+            failed=1
+          else
+            echo "OK: No tracked files exceed 1 MB."
+          fi
+
+          echo "==> [3/4] Checking GitHub Actions workflow allowlist..."
+          allowed_workflows="^(mac\.yml|release-windows\.yml|security-guard\.yml|trailers\.yml)$"
+          for wf in .github/workflows/*; do
+            [ -e "$wf" ] || continue
+            base=$(basename "$wf")
+            if ! [[ "$base" =~ $allowed_workflows ]]; then
+              echo "::error::Unexpected workflow file detected: $wf (update allowlist in security-guard.yml if intentional)"
+              failed=1
+            fi
+          done
+          echo "OK: Workflow allowlist check complete."
+
+          echo "==> [4/4] Checking for cloned consecutive commit metadata (AI Hulud signature)..."
+          if [ "$(git rev-list --count HEAD)" -ge 2 ]; then
+            head_meta=$(git log -n 1 --format='%at|%s' HEAD)
+            prev_meta=$(git log -n 1 --format='%at|%s' HEAD~1)
+            if [ "$head_meta" = "$prev_meta" ]; then
+              echo "::error::Consecutive commits share identical timestamp and subject ($head_meta) — inspect immediately!"
+              failed=1
+            else
+              echo "OK: Recent commit metadata looks normal."
+            fi
+          fi
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Repository security guard failed! Review recent commits and files immediately before pulling locally."
+            exit 1
+          fi
+          echo "All repository security guard checks passed."
