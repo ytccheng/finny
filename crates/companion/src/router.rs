@@ -6,7 +6,7 @@ use crate::snapshot::ProgressSnapshot;
 use kalino_base::lexicon;
 
 /// Commands handled locally with zero LLM latency (both idle and while working).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalCommand {
     Stop,
     SetVoice(VoicePersona),
@@ -18,6 +18,9 @@ pub enum LocalCommand {
     StartRecord,
     StopRecord,
     CycleVoice,
+    Remember(String),
+    Forget(String),
+    PraiseChat,
 }
 
 /// Classification outcome from the mid-task side-channel LLM router.
@@ -26,6 +29,17 @@ pub enum SideRoute {
     Feedback(String),
     Modify { ack: String, text: String },
     Ignore,
+}
+
+/// Classification outcome from the idle-state smart brain gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdleRoute {
+    /// Pure chat, praise, greeting, or question answered directly by voice without touching the desktop.
+    Chat(String),
+    /// User taught Finny a durable preference/rule to store in `MemoryStore`.
+    Remember { fact: String, ack: String },
+    /// Genuine desktop control task to hand off to `Core`.
+    Task,
 }
 
 const ZH_NEGATION_PREFIXES: &[&str] = &[
@@ -698,6 +712,171 @@ fn match_cycle_voice(lower: &str, bare: &str) -> bool {
     contains_any(bare, CYCLE_ZH) || contains_any(lower, CYCLE_EN)
 }
 
+fn trim_leading_punct(s: &str) -> &str {
+    s.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '，' | ',' | '：' | ':' | '。' | '、' | '！' | '!' | '哈' | '啊' | '呀')
+    })
+    .trim()
+}
+
+fn match_remember(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    const PREFIXES_ZH: &[&str] = &[
+        "帮我记住",
+        "请你记住",
+        "请记住",
+        "你记住",
+        "小鳍记住",
+        "记住一下",
+        "记住",
+        "帮我记一下",
+        "记一下",
+        "记下来",
+    ];
+    for &p in PREFIXES_ZH {
+        if let Some(rest) = trimmed.strip_prefix(p) {
+            let fact = trim_leading_punct(rest);
+            if fact.chars().count() >= 3 {
+                return Some(fact.to_string());
+            }
+        }
+    }
+    let lower = normalize_lower(trimmed);
+    for p in ["remember that ", "please remember ", "remember "] {
+        if lower.starts_with(p) {
+            let fact = trimmed[p.len()..].trim();
+            if fact.chars().count() >= 4 {
+                return Some(fact.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn match_forget(text: &str, lower: &str, bare: &str) -> Option<String> {
+    if contains_any(bare, &["清空记忆", "清除所有记忆", "忘掉所有记忆", "忘记所有记忆", "删除所有记忆"])
+        || contains_any(lower, &["clear all memory", "forget everything"])
+    {
+        return Some("全部".into());
+    }
+    let trimmed = text.trim();
+    const PREFIXES_ZH: &[&str] = &[
+        "帮我忘掉关于",
+        "忘掉关于",
+        "忘记关于",
+        "删除关于",
+        "清除关于",
+        "忘掉记忆",
+        "删除记忆",
+        "帮我忘掉",
+        "忘掉",
+        "忘记",
+    ];
+    for &p in PREFIXES_ZH {
+        if let Some(rest) = trimmed.strip_prefix(p) {
+            let query = trim_leading_punct(rest)
+                .trim_end_matches("的记忆")
+                .trim_end_matches("记忆")
+                .trim();
+            if query.chars().count() >= 2 && (trimmed.contains("记忆") || p.contains("关于")) {
+                return Some(query.to_string());
+            }
+        }
+    }
+    for p in ["forget about ", "delete memory about ", "forget memory "] {
+        if lower.starts_with(p) {
+            let q = trimmed[p.len()..].trim();
+            if q.chars().count() >= 2 {
+                return Some(q.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Returns true when the utterance contains an unmistakable computer-control verb/intent.
+/// Used to avoid hijacking compound commands (e.g. "不错，帮我打开微信") as pure praise,
+/// and to fast-path obvious desktop actions past the idle LLM gate with zero latency.
+pub fn looks_like_direct_desktop_task(text: &str) -> bool {
+    let lower = normalize_lower(text);
+    let bare = lexicon::bare(text);
+    const DESKTOP_VERBS_ZH: &[&str] = &[
+        "打开", "启动", "点击", "点一下", "双击", "右键", "输入", "打字", "搜索", "查一下", "查找",
+        "发送", "发给", "发一条", "回复", "关闭", "关掉", "最小化", "最大化", "新建", "创建", "保存",
+        "下载", "安装", "卸载", "删除", "删掉", "整理", "复制", "粘贴", "拖到", "放到", "放进",
+        "切换窗口", "切到", "打开网页", "访问", "登录", "运行", "执行", "写一个", "帮我写", "帮我做",
+        "帮我发", "帮我查", "帮我找", "帮我改", "帮我把", "再做一遍", "重做", "再来一次",
+    ];
+    const DESKTOP_VERBS_EN: &[&str] = &[
+        "open ", "click ", "type ", "search ", "send ", "close ", "create ", "download ",
+        "install ", "delete ", "copy ", "paste ", "run ", "write ", "launch ", "switch to ",
+    ];
+    contains_any(&bare, DESKTOP_VERBS_ZH) || contains_any(&lower, DESKTOP_VERBS_EN)
+}
+
+fn match_praise_chat(lower: &str, bare: &str) -> bool {
+    // Never treat compound utterances with an action request or question mark + task as pure praise.
+    if looks_like_direct_desktop_task(bare) || bare.chars().count() > 28 {
+        return false;
+    }
+    const PRAISE_ZH: &[&str] = &[
+        "表现得还可以",
+        "表现还可以",
+        "表现得不错",
+        "表现不错",
+        "表现挺好",
+        "表现很好",
+        "做得还可以",
+        "做得不错",
+        "做得很好",
+        "做得真好",
+        "干得不错",
+        "干得漂亮",
+        "挺不错的",
+        "还不错",
+        "很不错",
+        "不错哦",
+        "不错不错",
+        "真不错",
+        "真棒",
+        "太棒了",
+        "好棒",
+        "真聪明",
+        "很聪明",
+        "好聪明",
+        "厉害了",
+        "真厉害",
+        "好厉害",
+        "辛苦了",
+        "辛苦啦",
+        "谢谢你",
+        "谢谢啦",
+        "多谢",
+        "感谢你",
+        "夸夸你",
+        "给你点赞",
+        "点赞",
+        "完美",
+        "棒棒哒",
+    ];
+    const PRAISE_EN: &[&str] = &[
+        "good job",
+        "great job",
+        "well done",
+        "nice work",
+        "nice job",
+        "awesome",
+        "thank you",
+        "thanks",
+        "you did great",
+        "pretty good",
+    ];
+    if contains_any(bare, PRAISE_ZH) || contains_any(lower, PRAISE_EN) {
+        return true;
+    }
+    matches!(bare, "谢谢" | "不错" | "很好" | "厉害" | "真好" | "可以" | "牛逼" | "牛")
+}
+
 /// Match zero-latency stop phrases and local companion control commands.
 /// Respects Chinese and English negations such as `"别停"` and `"don't stop"`.
 pub fn match_local_command(text: &str) -> Option<LocalCommand> {
@@ -722,6 +901,12 @@ pub fn match_local_command(text: &str) -> Option<LocalCommand> {
     if let Some(shot) = match_screenshot(&lower, &bare) {
         return Some(shot);
     }
+    if let Some(fact) = match_remember(text) {
+        return Some(LocalCommand::Remember(fact));
+    }
+    if let Some(query) = match_forget(text, &lower, &bare) {
+        return Some(LocalCommand::Forget(query));
+    }
     if let Some(muted) = match_mute(&lower, &bare) {
         return Some(LocalCommand::SetMute(muted));
     }
@@ -740,7 +925,119 @@ pub fn match_local_command(text: &str) -> Option<LocalCommand> {
     if let Some(effect) = match_effect(&lower, &bare) {
         return Some(LocalCommand::SetEffect(effect));
     }
+    if match_praise_chat(&lower, &bare) {
+        return Some(LocalCommand::PraiseChat);
+    }
 
+    None
+}
+
+/// Build the compact single-turn prompt for the idle-state smart brain gate.
+/// Distinguishes casual chat / praise / Q&A (`CHAT|`), teaching a preference (`REMEMBER|`),
+/// and genuine desktop computer-control instructions (`TASK|`).
+pub fn build_idle_gate_prompt(
+    persona: VoicePersona,
+    recent_turns: &str,
+    memory_ctx: &str,
+    user_text: &str,
+) -> String {
+    let spec = persona.spec();
+    let mem_block = if memory_ctx.trim().is_empty() {
+        "无".to_string()
+    } else {
+        memory_ctx.trim().to_string()
+    };
+    format!(
+        "你是桌面陪伴助手小鳍（人设：{label}；风格：{style}）。\n\
+当前电脑处于空闲待命状态（没有正在执行的任务）。\n\
+最近记录：\n{recent}\n\n\
+长期记忆：\n{mem_block}\n\n\
+用户刚才说：{user_text}\n\n\
+请判断用户是不是要你现在去操作电脑（点击/输入/打开软件/处理文件等），并严格只输出单行结果（不要代码块或多余解释）：\n\
+1. 夸奖、感谢、闲聊、打招呼、问常识/问你刚才做了什么/评价你：输出 CHAT|<符合人设的1-2句自然口语回复>\n\
+2. 教你记住偏好、习惯、禁忌或以后怎么做的规则（不需要立刻操作电脑）：输出 REMEMBER|<提炼成简短一句规则>|<符合人设的确认回复>\n\
+3. 明确要求你现在去操作电脑完成某个任务：输出 TASK|",
+        label = spec.label,
+        style = spec.system_prompt,
+        recent = recent_turns.trim(),
+        user_text = user_text.trim(),
+    )
+}
+
+/// Parse the idle-state brain gate reply. Any unknown/malformed output safely defaults to `IdleRoute::Task`
+/// so genuine user instructions are never silently dropped.
+pub fn parse_idle_gate_reply(raw: &str) -> IdleRoute {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue;
+        }
+        if let Some(body) = strip_tag_prefix(trimmed, "CHAT") {
+            let msg = body.trim();
+            if !msg.is_empty() {
+                return IdleRoute::Chat(msg.to_string());
+            }
+        }
+        if let Some(body) = strip_tag_prefix(trimmed, "REMEMBER") {
+            let mut parts = body.splitn(2, |c| c == '|' || c == '｜');
+            let fact = parts.next().unwrap_or("").trim();
+            let ack = parts.next().unwrap_or("").trim();
+            if fact.chars().count() >= 2 {
+                let ack_text = if ack.is_empty() {
+                    "好哒，我记住啦！下次一定会照这样做！".to_string()
+                } else {
+                    ack.to_string()
+                };
+                return IdleRoute::Remember {
+                    fact: fact.to_string(),
+                    ack: ack_text,
+                };
+            }
+        }
+        if strip_tag_prefix(trimmed, "TASK").is_some() || trimmed.eq_ignore_ascii_case("TASK") {
+            return IdleRoute::Task;
+        }
+    }
+    IdleRoute::Task
+}
+
+/// Build the background post-task distillation prompt so Finny learns generalizable lessons ("举一反三").
+pub fn build_lesson_prompt(goal: &str, recent_steps: &[String], outcome: &str) -> String {
+    let steps = if recent_steps.is_empty() {
+        "无".to_string()
+    } else {
+        recent_steps.join(" -> ")
+    };
+    format!(
+        "你刚在 Windows 桌面上完成了一个任务。\n\
+- 任务目标：{goal}\n\
+- 执行结果：{outcome}\n\
+- 关键步骤：{steps}\n\n\
+请提炼一条以后遇到类似任务可以举一反三的简短经验（不超过40字，包含具体软件/场景和有效做法或避坑点）。\n\
+如果这个任务过于简单（如只点了一下）没有复用价值，输出 SKIP|\n\
+否则严格只输出单行：LESSON|<一句话经验>",
+        goal = goal.trim(),
+        outcome = outcome.trim(),
+    )
+}
+
+/// Parse the post-task lesson distiller reply. Returns `None` on `SKIP|` or empty/malformed output.
+pub fn parse_lesson_reply(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue;
+        }
+        if strip_tag_prefix(trimmed, "SKIP").is_some() || trimmed.eq_ignore_ascii_case("SKIP") {
+            return None;
+        }
+        if let Some(body) = strip_tag_prefix(trimmed, "LESSON") {
+            let lesson = body.trim();
+            if lesson.chars().count() >= 5 {
+                return Some(lesson.chars().take(120).collect());
+            }
+        }
+    }
     None
 }
 
@@ -1138,5 +1435,67 @@ mod tests {
         // Video/audio editing tasks must NOT be hijacked by CycleVoice
         assert_eq!(match_local_command("在剪映里给视频换个声音"), None);
         assert_eq!(match_local_command("给这个音频文件换个配音"), None);
+    }
+
+    #[test]
+    fn test_praise_memory_commands_and_idle_gate_parsers() {
+        // Pure praise & thanks must NOT repeat the previous desktop task
+        assert_eq!(
+            match_local_command("你表现得还可以挺不错的"),
+            Some(LocalCommand::PraiseChat)
+        );
+        assert_eq!(match_local_command("干得漂亮"), Some(LocalCommand::PraiseChat));
+        assert_eq!(match_local_command("辛苦啦谢谢"), Some(LocalCommand::PraiseChat));
+        assert_eq!(match_local_command("good job!"), Some(LocalCommand::PraiseChat));
+        // Compound praise + real desktop command must NOT be swallowed as PraiseChat
+        assert_eq!(match_local_command("不错，现在帮我打开微信"), None);
+        assert_eq!(match_local_command("谢谢，再帮我发送一下文件"), None);
+
+        // Explicit remember & forget commands
+        assert_eq!(
+            match_local_command("记住，以后发微信文件默认发给文件传输助手"),
+            Some(LocalCommand::Remember("以后发微信文件默认发给文件传输助手".into()))
+        );
+        assert_eq!(
+            match_local_command("帮我记住我常用Edge浏览器"),
+            Some(LocalCommand::Remember("我常用Edge浏览器".into()))
+        );
+        assert_eq!(
+            match_local_command("忘掉关于微信的记忆"),
+            Some(LocalCommand::Forget("微信".into()))
+        );
+        assert_eq!(
+            match_local_command("清空记忆"),
+            Some(LocalCommand::Forget("全部".into()))
+        );
+
+        // Direct desktop task detector
+        assert!(looks_like_direct_desktop_task("帮我打开浏览器查一下今天天气"));
+        assert!(!looks_like_direct_desktop_task("你刚才表现得还可以"));
+        assert!(!looks_like_direct_desktop_task("你好呀小鳍"));
+
+        // Idle gate parser (defaults safely to Task on unknown/malformed lines)
+        assert_eq!(
+            parse_idle_gate_reply("CHAT|嘿嘿谢谢夸奖，下次还会更棒哒！"),
+            IdleRoute::Chat("嘿嘿谢谢夸奖，下次还会更棒哒！".into())
+        );
+        assert_eq!(
+            parse_idle_gate_reply("REMEMBER|发微信默认用文件传输助手|好哒我记住啦！"),
+            IdleRoute::Remember {
+                fact: "发微信默认用文件传输助手".into(),
+                ack: "好哒我记住啦！".into(),
+            }
+        );
+        assert_eq!(parse_idle_gate_reply("TASK|"), IdleRoute::Task);
+        assert_eq!(parse_idle_gate_reply("FEEDBACK|unrelated mock"), IdleRoute::Task);
+        assert_eq!(parse_idle_gate_reply(""), IdleRoute::Task);
+
+        // Post-task lesson distiller parser
+        assert_eq!(
+            parse_lesson_reply("LESSON|在微信发图时先点击底部输入框再按Ctrl+V更稳"),
+            Some("在微信发图时先点击底部输入框再按Ctrl+V更稳".into())
+        );
+        assert_eq!(parse_lesson_reply("SKIP|"), None);
+        assert_eq!(parse_lesson_reply("random text"), None);
     }
 }

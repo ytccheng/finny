@@ -40,8 +40,9 @@ use kalino_base::protocol::{
 use kalino_base::protocol::{named_as, waited, window_at, Began, Window, NAMED_COVERED, NO_TARGET, PRESSES};
 // [finny hook]
 use kalino_companion::{
-    build_side_prompt, match_local_command, parse_side_reply, CompanionRuntime, EffectId,
-    LocalCommand, OutfitId, SideRoute, VoicePersona,
+    build_idle_gate_prompt, build_lesson_prompt, build_side_prompt, looks_like_direct_desktop_task,
+    match_local_command, parse_idle_gate_reply, parse_lesson_reply, parse_side_reply,
+    CompanionRuntime, EffectId, IdleRoute, LocalCommand, OutfitId, SideRoute, VoicePersona,
 };
 use kalino_desktop::drive::Desktop;
 use kalino_judge::aim::{aim, found, found_in_window, other_than, reads_as, Found, Reading, REACH, REACH_BUDGET,
@@ -1173,6 +1174,159 @@ impl Shared {
         }
     }
 
+    // [finny hook]
+    /// Persist a durable user preference/rule locally and speak confirmation.
+    pub fn remember_preference(&self, fact: &str) {
+        let Some(c) = &self.companion else { return };
+        match c.memory.add_preference(fact) {
+            Ok(true) => {
+                let ack = "好哒，我记住啦！下次遇到相关任务一定会照这样做！";
+                self.log(Who::RUNTIME, &format!("memory saved preference: {fact}"), false, &[]);
+                self.push_pet(json!({"pet_state": "happy", "pet_text": "已记住啦！"}));
+                c.speak(ack);
+            }
+            Ok(false) => {
+                c.speak("没听清要记住什么，可以再跟我说具体一点哦。");
+            }
+            Err(e) => {
+                self.log(Who::RUNTIME, &format!("memory save failed: {e}"), false, &[]);
+                c.speak("哎呀，这次没存上记忆，稍后再试试哦。");
+            }
+        }
+    }
+
+    // [finny hook]
+    /// Remove matching preferences/experiences from persistent memory and confirm by voice.
+    pub fn forget_memory(&self, query: &str) {
+        let Some(c) = &self.companion else { return };
+        match c.memory.forget_matching(query) {
+            Ok(n) if n > 0 => {
+                let ack = if query == "全部" {
+                    format!("好哒，已经清空全部 {n} 条记忆啦！")
+                } else {
+                    format!("好哒，已经忘掉关于「{query}」的 {n} 条记忆啦！")
+                };
+                self.log(Who::RUNTIME, &format!("memory forgot {n} entries for '{query}'"), false, &[]);
+                self.push_pet(json!({"pet_text": ack}));
+                c.speak(ack);
+            }
+            Ok(_) => {
+                let ack = "记忆库里没有找到相关内容哦。";
+                self.push_pet(json!({"pet_text": ack}));
+                c.speak(ack);
+            }
+            Err(e) => {
+                self.log(Who::RUNTIME, &format!("memory forget failed: {e}"), false, &[]);
+            }
+        }
+    }
+
+    // [finny hook]
+    /// Respond warmly to praise/thanks in idle or active state without touching the desktop.
+    pub fn reply_praise(&self, user_text: &str) {
+        let Some(c) = &self.companion else { return };
+        let ack = c.settings().voice.ack_praise();
+        c.memory.record_turn(user_text, "chat", ack);
+        self.log(Who::ASSISTANT, &format!("praise reply: {ack}"), false, &[]);
+        self.chat("assistant", ack, "", "", "");
+        self.push_pet(json!({"pet_state": "happy", "pet_text": ack}));
+        c.speak(ack);
+    }
+
+    // [finny hook]
+    /// Idle-state smart brain gate: classifies ambiguous idle utterances into CHAT / REMEMBER / TASK
+    /// so casual conversation never repeats the previous desktop task.
+    fn handle_idle_gate(&self, user_text: String, stop_gen: u64) {
+        let Some(c) = self.companion.clone() else { return };
+        let persona = c.settings().voice;
+        let recent = c.memory.recent_context(3);
+        let mem_ctx = c.memory.recall_for_task(&user_text, 4, 2);
+        let prompt = build_idle_gate_prompt(persona, &recent, &mem_ctx, &user_text);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let planner = self.planner();
+        let _ = std::thread::Builder::new()
+            .name("idle-gate-llm".into())
+            .spawn(move || {
+                let res = model(|| planner.side_reply(&prompt));
+                let _ = tx.send(res);
+            });
+        let route = match rx.recv_timeout(std::time::Duration::from_millis(2500)) {
+            Ok(Ok(raw)) => parse_idle_gate_reply(&raw),
+            Ok(Err(err)) => {
+                self.log(Who::RUNTIME, &format!("idle_gate fallback to task: {err}"), true, &[]);
+                IdleRoute::Task
+            }
+            Err(_) => {
+                self.log(Who::RUNTIME, "idle_gate timed out, falling back to task", true, &[]);
+                IdleRoute::Task
+            }
+        };
+        if self.is_over() || self.companion_stop_gen.load(Ordering::SeqCst) != stop_gen {
+            return;
+        }
+        match route {
+            IdleRoute::Chat(reply) => {
+                c.memory.record_turn(&user_text, "chat", &reply);
+                self.log(Who::ASSISTANT, &format!("idle chat: {reply}"), false, &[]);
+                self.chat("assistant", &reply, "", "", "");
+                self.push_pet(json!({"pet_state": "happy", "pet_text": reply}));
+                c.speak(reply);
+            }
+            IdleRoute::Remember { fact, ack } => {
+                let _ = c.memory.add_preference(&fact);
+                c.memory.record_turn(&user_text, "remember", &fact);
+                self.log(Who::ASSISTANT, &format!("idle remember: {fact}"), false, &[]);
+                self.chat("assistant", &ack, "", "", "");
+                self.push_pet(json!({"pet_state": "happy", "pet_text": ack}));
+                c.speak(ack);
+            }
+            IdleRoute::Task => {
+                self.put(Typed {
+                    t: self.now().into(),
+                    text: user_text,
+                });
+            }
+        }
+    }
+
+    // [finny hook]
+    /// Record a completed task turn and asynchronously distill a reusable lesson into `MemoryStore`.
+    fn distill_task_lesson(self: &Arc<Self>, goal: String, steps: Vec<String>, outcome: String) {
+        let Some(c) = self.companion.clone() else { return };
+        if goal.trim().is_empty() {
+            return;
+        }
+        let summary = if steps.is_empty() {
+            "已完成".to_string()
+        } else {
+            steps.join(" -> ")
+        };
+        c.memory.record_turn(&goal, &outcome, &summary);
+        if steps.is_empty() {
+            return;
+        }
+        let me = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("finny-lesson-distill".into())
+            .spawn(move || {
+                let prompt = build_lesson_prompt(&goal, &steps, &outcome);
+                let planner = me.planner();
+                if let Ok(raw) = model(|| planner.side_reply(&prompt)) {
+                    if let Some(lesson) = parse_lesson_reply(&raw) {
+                        if let Ok(true) = c.memory.add_experience(&goal, &lesson) {
+                            me.log(
+                                Who::RUNTIME,
+                                &format!("learned experience: {goal} -> {lesson}"),
+                                true,
+                                &[],
+                            );
+                        }
+                    }
+                }
+            });
+    }
+
     fn put(&self, ev: impl Into<Event>) {
         self.events.put(Ev::Event(ev.into()));
     }
@@ -1592,7 +1746,32 @@ impl Shared {
                 }
             })));
         }
-        let got = model(|| planner.plan(&req));
+        // [finny hook] Inject relevant long-term preferences & past experiences for generalization
+        let req_to_send = if let Some(c) = &self.companion {
+            let first_idx = usize::try_from(req.first).unwrap_or(0);
+            let query: String = req
+                .transcript
+                .get(first_idx..)
+                .unwrap_or(&req.transcript)
+                .iter()
+                .map(|w| w.text.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mem_ctx = c.memory.recall_for_task(&query, 4, 3);
+            if !mem_ctx.is_empty() && !query.is_empty() {
+                let mut enriched = req.clone();
+                if let Some(slot) = enriched.transcript.get_mut(first_idx) {
+                    slot.text = format!("{}\n\n{mem_ctx}", slot.text);
+                }
+                enriched
+            } else {
+                req.clone()
+            }
+        } else {
+            req.clone()
+        };
+        let got = model(|| planner.plan(&req_to_send));
         let took = self.now() - t;
         {
             let mut tel = lock(&self.telling);
@@ -3341,6 +3520,9 @@ impl Live {
                             LocalCommand::StartRecord => self.s.control_record("start"),
                             LocalCommand::StopRecord => self.s.control_record("stop"),
                             LocalCommand::CycleVoice => self.s.cycle_voice(),
+                            LocalCommand::Remember(fact) => self.s.remember_preference(&fact),
+                            LocalCommand::Forget(q) => self.s.forget_memory(&q),
+                            LocalCommand::PraiseChat => self.s.reply_praise(&s.text),
                             LocalCommand::Stop => unreachable!(),
                         }
                     }
@@ -3394,6 +3576,25 @@ impl Live {
             let stop_gen = self.s.companion_stop_gen.load(Ordering::SeqCst);
             self.s.work("side-reply".into(), None, move |shared| {
                 shared.handle_side_reply(user_text, stop_gen);
+            });
+            return true;
+        }
+
+        // [finny hook] Idle-state smart brain gate: prevent casual chat, questions, or praise
+        // from triggering unintended desktop-automation tasks or repeating the last task.
+        if !is_working
+            && core_state.status != "choosing"
+            && core_state.session
+            && s.r#final
+            && !lx::says_nothing(&s.text)
+            && !looks_like_direct_desktop_task(&s.text)
+        {
+            c.cancel_speech();
+            self.close_core_utterance(s.t);
+            let user_text = s.text.clone();
+            let stop_gen = self.s.companion_stop_gen.load(Ordering::SeqCst);
+            self.s.work("idle-gate".into(), None, move |shared| {
+                shared.handle_idle_gate(user_text, stop_gen);
             });
             return true;
         }
@@ -3462,13 +3663,16 @@ impl Live {
         }
         if st.status != prev_status {
             c.snapshot.set_status(&st.status);
-            if st.status == "done"
-                && !self.s.companion_said_this_turn.load(Ordering::SeqCst)
-                && !self.s.interrupted.load(Ordering::SeqCst)
-            {
-                let ack = c.settings().voice.ack_done();
-                self.s.push_pet(json!({"pet_state": "happy", "pet_text": ack}));
-                c.speak(ack);
+            if st.status == "done" {
+                let snap = c.snapshot.read();
+                self.s.distill_task_lesson(snap.goal, snap.recent_steps, "done".into());
+                if !self.s.companion_said_this_turn.load(Ordering::SeqCst)
+                    && !self.s.interrupted.load(Ordering::SeqCst)
+                {
+                    let ack = c.settings().voice.ack_done();
+                    self.s.push_pet(json!({"pet_state": "happy", "pet_text": ack}));
+                    c.speak(ack);
+                }
             }
         }
         self.s.sync_pet_state(&st.status);

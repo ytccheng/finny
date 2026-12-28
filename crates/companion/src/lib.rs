@@ -3,6 +3,7 @@
 //! dual-engine TTS, and interruptible audio player.
 
 pub mod asr;
+pub mod memory;
 pub mod persona;
 pub mod player;
 pub mod router;
@@ -11,13 +12,16 @@ pub mod store;
 pub mod tts;
 
 pub use asr::{encode_wav_pcm, strip_asr_tags, CloudAsrClient};
+pub use memory::{ExperienceEntry, MemoryData, MemoryEntry, MemoryStore, TurnSummary};
 pub use persona::{EffectId, OutfitId, VoicePersona, VoiceSpec};
 pub use player::{
     default_audio_sink, text_resembles_spoken, AudioSink, SpeakEvent, SpeakingCallback,
     SpeechPlayer,
 };
 pub use router::{
-    build_side_prompt, match_local_command, parse_side_reply, LocalCommand, SideRoute,
+    build_idle_gate_prompt, build_lesson_prompt, build_side_prompt, looks_like_direct_desktop_task,
+    match_local_command, parse_idle_gate_reply, parse_lesson_reply, parse_side_reply, IdleRoute,
+    LocalCommand, SideRoute,
 };
 pub use snapshot::{ProgressSnapshot, SnapshotBox};
 pub use store::{default_path, CompanionSettings};
@@ -31,12 +35,13 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-/// Thread-safe companion runtime coordinating persisted settings, progress snapshots,
-/// and interruptible TTS playback for the engine and desktop pet.
+/// Thread-safe companion runtime coordinating persisted settings, long-term memory,
+/// progress snapshots, and interruptible TTS playback for the engine and desktop pet.
 pub struct CompanionRuntime {
     settings_path: PathBuf,
     settings: RwLock<CompanionSettings>,
     pub snapshot: Arc<SnapshotBox>,
+    pub memory: Arc<MemoryStore>,
     tts: Arc<TtsEngine>,
     player: SpeechPlayer,
 }
@@ -63,10 +68,13 @@ impl CompanionRuntime {
         sink: Arc<dyn AudioSink>,
     ) -> Self {
         let player = SpeechPlayer::new(tts.clone(), sink);
+        let memory_path = path.with_file_name("memory.json");
+        let memory = Arc::new(MemoryStore::load(memory_path));
         Self {
             settings_path: path,
             settings: RwLock::new(settings),
             snapshot: Arc::new(SnapshotBox::new()),
+            memory,
             tts,
             player,
         }

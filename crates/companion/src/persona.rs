@@ -204,6 +204,17 @@ impl VoicePersona {
         }
     }
 
+    pub fn ack_praise(self) -> &'static str {
+        match self {
+            Self::FemaleCute => "嘿嘿，谢谢夸奖啦！下次小鳍还会更棒哒！",
+            Self::FemaleCool => "不客气，分内之事。有需要随时叫我。",
+            Self::FemaleWarm => "哈哈太开心啦！能帮上你的忙我超有干劲的！",
+            Self::MaleCute => "嘿嘿过奖啦！有事随时喊我，继续冲！",
+            Self::MaleCool => "收到。有新任务随时吩咐。",
+            Self::MaleWarm => "多谢认可！随时待命，下个任务也包在我身上！",
+        }
+    }
+
     pub fn fallback_progress(self, snap: &ProgressSnapshot) -> String {
         let step_desc = if !snap.current_step.trim().is_empty() {
             snap.current_step.trim()

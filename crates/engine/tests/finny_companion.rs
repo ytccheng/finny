@@ -271,6 +271,7 @@ struct MockPlanner {
     plan_count: AtomicUsize,
     side_reply_response: Mutex<Result<String, String>>,
     side_prompts: Arc<Mutex<Vec<String>>>,
+    plan_transcripts: Arc<Mutex<Vec<String>>>,
     say_on_second: Option<String>,
 }
 
@@ -280,13 +281,16 @@ impl MockPlanner {
             plan_count: AtomicUsize::new(0),
             side_reply_response: Mutex::new(Ok(side_reply.to_string())),
             side_prompts: Arc::new(Mutex::new(Vec::new())),
+            plan_transcripts: Arc::new(Mutex::new(Vec::new())),
             say_on_second: None,
         })
     }
 }
 
 impl Planner for MockPlanner {
-    fn plan(&self, _req: &Plan) -> Result<Decision, Failed> {
+    fn plan(&self, req: &Plan) -> Result<Decision, Failed> {
+        let joined: String = req.transcript.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" | ");
+        self.plan_transcripts.lock().unwrap().push(joined);
         let n = self.plan_count.fetch_add(1, Ordering::SeqCst);
         if n == 0 {
             let mut args = kalino_base::protocol::Json::new();
@@ -594,6 +598,7 @@ fn test_local_commands_modify_and_verbatim_say() {
         plan_count: AtomicUsize::new(0),
         side_reply_response: Mutex::new(Ok("MODIFY|收到，马上改成发给李四！".into())),
         side_prompts: Arc::new(Mutex::new(Vec::new())),
+        plan_transcripts: Arc::new(Mutex::new(Vec::new())),
         say_on_second: Some("确认要发送邮件给李四吗？".into()),
     });
     let (companion, spoken, spoken_cvar) = make_test_companion(&dir);
@@ -1188,6 +1193,82 @@ fn test_mid_task_screenshot_and_screen_recording_do_not_interrupt_task() {
     assert_eq!(res.status, "done", "background task must complete normally without being stopped by 停止录屏");
     assert_eq!(desktop.screenshot_calls.load(Ordering::SeqCst), 1);
     assert_eq!(*desktop.record_actions.lock().unwrap(), vec!["start".to_string(), "stop".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test:
+/// 1. Remembering a preference via voice persists it in `MemoryStore` and injects it into future plans.
+/// 2. Praising Finny after a task completes ("你表现得还可以挺不错的") replies warmly by voice and
+///    NEVER re-executes the previous desktop task.
+#[test]
+fn test_idle_praise_does_not_repeat_task_and_memory_injects_into_planner() {
+    let dir = temp_dir_for("idle_praise_and_memory");
+    let desktop = FakeDesktop::new(None, false);
+    let planner = MockPlanner::new("CHAT|嘿嘿谢谢你！");
+    let transcripts = Arc::clone(&planner.plan_transcripts);
+    let (companion, spoken, spoken_cvar) = make_test_companion(&dir);
+
+    let mut live = Live::new(
+        desktop.clone(),
+        planner,
+        Box::new(Core::new("test", live_voice_core(), None)),
+        &dir.join("trace.jsonl"),
+        Setup {
+            no_hand_stop: true,
+            companion: Some(companion.clone()),
+            ..Setup::default()
+        },
+    )
+    .unwrap();
+
+    let shared = live.s.clone();
+    let spoken_c = Arc::clone(&spoken);
+    let cvar_c = Arc::clone(&spoken_cvar);
+    let listen: kalino_engine::live::Listen = Box::new(move |begin| {
+        assert!(wait_until(Duration::from_secs(2), || shared.status() == "listening"));
+
+        // 1. Teach Finny a preference (zero desktop execution)
+        let mut u1 = begin();
+        (u1.heard)("记住，以后发微信默认发给文件传输助手", true, false);
+        (u1.done)(Default::default());
+        assert!(wait_for_spoken(&spoken_c, &cvar_c, "记住啦", Duration::from_secs(3)));
+
+        // 2. Run a real desktop task — memory should be recalled & injected into Planner::plan
+        let mut u2 = begin();
+        (u2.heard)("帮我打开微信发送消息", true, false);
+        (u2.done)(Default::default());
+        assert!(wait_until(Duration::from_secs(3), || shared.status() == "done"));
+
+        // 3. Praise Finny after completion — must speak praise reply and NEVER re-run the desktop task
+        let mut u3 = begin();
+        (u3.heard)("你表现得还可以挺不错的", true, false);
+        (u3.done)(Default::default());
+        assert!(wait_for_spoken(&spoken_c, &cvar_c, "谢谢夸奖", Duration::from_secs(3)));
+
+        // 4. Ask a casual idle question — IdleGate answers CHAT| without touching desktop
+        let mut u4 = begin();
+        (u4.heard)("小鳍你刚才在干嘛呀", true, false);
+        (u4.done)(Default::default());
+        assert!(wait_for_spoken(&spoken_c, &cvar_c, "嘿嘿谢谢你", Duration::from_secs(3)));
+
+        // End session cleanly
+        shared.pet_quit();
+        Ok(())
+    });
+
+    let _res = live.run("", 5.0, &[], 0.0, Some(listen));
+
+    assert_eq!(
+        desktop.execute_count.load(Ordering::SeqCst),
+        1,
+        "praise and idle chat must NOT re-execute the completed desktop task"
+    );
+    let seen_transcripts = transcripts.lock().unwrap();
+    assert!(
+        seen_transcripts.iter().any(|t| t.contains("文件传输助手")),
+        "recalled preference must be injected into planner request: {seen_transcripts:?}"
+    );
+    assert_eq!(companion.memory.snapshot().preferences.len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
