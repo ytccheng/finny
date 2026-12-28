@@ -1015,6 +1015,101 @@ impl Shared {
     }
 
     // [finny hook]
+    /// Capture a native in-process screenshot (save PNG to Desktop + copy to clipboard)
+    /// without invoking the LLM or interrupting any running background task.
+    pub fn take_screenshot(self: &Arc<Self>) {
+        let me = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("finny-screenshot".into())
+            .spawn(move || {
+                match me.desktop.finny_screenshot() {
+                    Ok(res) => {
+                        let copied = res.get("clipboard").and_then(Value::as_bool).unwrap_or(false);
+                        let path = res.get("path").and_then(Value::as_str).unwrap_or("");
+                        let bubble = if copied {
+                            "已截图并复制到剪贴板！"
+                        } else {
+                            "截图已保存到桌面！"
+                        };
+                        let ack = if copied {
+                            "好哒，已经帮你截好图，存到桌面并且复制到剪贴板啦！"
+                        } else {
+                            "好哒，截图已经保存到桌面啦！"
+                        };
+                        me.log(Who::RUNTIME, &format!("native screenshot saved: {path} (clipboard={copied})"), false, &[]);
+                        me.push_pet(json!({"pet_text": bubble}));
+                        if let Some(c) = &me.companion {
+                            c.speak(ack);
+                        }
+                    }
+                    Err(e) => {
+                        me.log(Who::RUNTIME, &format!("native screenshot failed: {e}"), false, &[]);
+                        me.push_pet(json!({"pet_text": "截图失败，请再试一次"}));
+                        if let Some(c) = &me.companion {
+                            c.speak("哎呀，这次截图没成功，稍等我再试试。");
+                        }
+                    }
+                }
+            });
+    }
+
+    // [finny hook]
+    /// Start, stop, or toggle native in-process MJPEG screen recording without invoking the LLM
+    /// or interrupting any running background task.
+    pub fn control_record(self: &Arc<Self>, action: &str) {
+        let me = self.clone();
+        let action = action.to_string();
+        let _ = std::thread::Builder::new()
+            .name("finny-record".into())
+            .spawn(move || {
+                match me.desktop.finny_record(&action) {
+                    Ok(res) => {
+                        let recording = res.get("recording").and_then(Value::as_bool).unwrap_or(false);
+                        let already = res.get("already_recording").and_then(Value::as_bool).unwrap_or(false);
+                        let was_recording = res.get("was_recording").and_then(Value::as_bool).unwrap_or(false);
+                        let path = res.get("path").and_then(Value::as_str).unwrap_or("");
+                        let secs = res.get("seconds").and_then(Value::as_f64).unwrap_or(0.0).round() as u64;
+                        if recording {
+                            let bubble = "录屏中…（说停止录屏结束）";
+                            let ack = if already {
+                                "正在录屏中哦，想结束直接说停止录屏就行！"
+                            } else {
+                                "好哒，已经开始录屏啦，录完跟我说停止录屏就行！"
+                            };
+                            me.log(Who::RUNTIME, &format!("native screen recording active: {path}"), false, &[]);
+                            me.push_pet(json!({"pet_recording": true, "pet_text": bubble}));
+                            if let Some(c) = &me.companion {
+                                c.speak(ack);
+                            }
+                        } else if was_recording {
+                            let bubble = format!("录屏已保存（{}秒）", secs.max(1));
+                            let ack = format!("录屏已经停好并存到桌面啦，一共录了{}秒！", secs.max(1));
+                            me.log(Who::RUNTIME, &format!("native screen recording saved: {path} ({secs}s)"), false, &[]);
+                            me.push_pet(json!({"pet_recording": false, "pet_text": bubble}));
+                            if let Some(c) = &me.companion {
+                                c.speak(ack);
+                            }
+                        } else {
+                            let bubble = "当前没有在录屏";
+                            let ack = "现在没有在录屏哦。";
+                            me.push_pet(json!({"pet_recording": false, "pet_text": bubble}));
+                            if let Some(c) = &me.companion {
+                                c.speak(ack);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        me.log(Who::RUNTIME, &format!("native screen record ({action}) failed: {e}"), false, &[]);
+                        me.push_pet(json!({"pet_recording": false, "pet_text": "录屏操作失败"}));
+                        if let Some(c) = &me.companion {
+                            c.speak("哎呀，这次录屏操作没成功，请再试一次。");
+                        }
+                    }
+                }
+            });
+    }
+
+    // [finny hook]
     /// Mid-task side-channel worker: answers progress/chat without touching `Core`, or smoothly
     /// injects a `Typed` modification if the user asked to change the active goal.
     /// Falls back to a persona-styled progress template on planner error or >2s timeout.
@@ -3229,6 +3324,9 @@ impl Live {
                             LocalCommand::SetEffect(e) => self.s.set_effect(e.id()),
                             LocalCommand::SetRoam(on) => self.s.set_roam(on),
                             LocalCommand::SetMute(muted) => self.s.set_mute(muted),
+                            LocalCommand::Screenshot => self.s.take_screenshot(),
+                            LocalCommand::StartRecord => self.s.control_record("start"),
+                            LocalCommand::StopRecord => self.s.control_record("stop"),
                             LocalCommand::Stop => unreachable!(),
                         }
                     }

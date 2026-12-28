@@ -54,6 +54,7 @@ struct Runtime {
     base_mood: PetMood,
     voice: String,
     muted: bool,
+    recording: bool,
     hovering: bool,
     tracking_leave: bool,
     pressed_zone: HitZone,
@@ -336,6 +337,10 @@ pub fn apply_show(what: &Json) {
                 rt.pending_panel = Some(panel_on);
                 changed = true;
             }
+            if let Some(rec) = what.get("pet_recording").and_then(Value::as_bool) {
+                rt.recording = rec;
+                changed = true;
+            }
         }
     }
     if changed {
@@ -374,6 +379,7 @@ pub fn create(agent: Arc<Agent>, initial: PetInit) {
         base_mood: PetMood::Idle,
         voice,
         muted: initial.muted,
+        recording: false,
         hovering: false,
         tracking_leave: false,
         pressed_zone: HitZone::None,
@@ -819,15 +825,22 @@ fn open_outfit_menu(h: HWND) {
 }
 
 fn open_effect_menu(h: HWND) {
-    let (current, roam) = {
+    let (current, roam, recording) = {
         let guard = host().rt.lock().unwrap();
         let Some(rt) = guard.as_ref() else { return };
-        (rt.pet.effect, rt.pet.roam_enabled)
+        (rt.pet.effect, rt.pet.roam_enabled, rt.recording)
     };
     let panel_on = panel::shown();
     let Some(menu) = PopupMenu::new() else { return };
-    menu.append(MF_STRING | MF_GRAYED, 0, "特效与模式");
+    menu.append(MF_STRING | MF_GRAYED, 0, "快捷工具");
+    menu.append(MF_STRING, 502, "一键截图（存桌面 + 剪贴板）");
+    menu.append(
+        MF_STRING | if recording { MF_CHECKED } else { MF_UNCHECKED },
+        503,
+        if recording { "停止录屏（保存视频到桌面）" } else { "开始录屏（保存视频到桌面）" },
+    );
     menu.append_separator();
+    menu.append(MF_STRING | MF_GRAYED, 0, "特效与模式");
     for (idx, effect) in PetEffect::ALL.iter().enumerate() {
         let flags = MF_STRING | if *effect == current { MF_CHECKED } else { MF_UNCHECKED };
         menu.append(flags, 400 + idx, effect.label());
@@ -885,6 +898,10 @@ fn open_effect_menu(h: HWND) {
         let next_panel = !panel_on;
         ui::set_panel(next_panel);
         post_inbox(json!({"kind": "pet_panel", "value": next_panel}));
+    } else if picked == 502 {
+        post_inbox(json!({"kind": "pet_screenshot"}));
+    } else if picked == 503 {
+        post_inbox(json!({"kind": "pet_record_toggle"}));
     }
 }
 

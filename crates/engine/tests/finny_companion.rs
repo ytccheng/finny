@@ -121,6 +121,8 @@ struct FakeDesktop {
     hand_calls: AtomicI64,
     esc_calls: AtomicI64,
     pet_payloads: Arc<Mutex<Vec<Value>>>,
+    screenshot_calls: Arc<AtomicUsize>,
+    record_actions: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeDesktop {
@@ -133,6 +135,8 @@ impl FakeDesktop {
             hand_calls: AtomicI64::new(0),
             esc_calls: AtomicI64::new(0),
             pet_payloads: Arc::new(Mutex::new(Vec::new())),
+            screenshot_calls: Arc::new(AtomicUsize::new(0)),
+            record_actions: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -229,6 +233,36 @@ impl Desktop for FakeDesktop {
 
     fn pet(&self, fields: &Value) {
         self.pet_payloads.lock().unwrap().push(fields.clone());
+    }
+
+    fn finny_screenshot(&self) -> Result<Value, Trouble> {
+        self.screenshot_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({
+            "ok": true,
+            "path": "C:\\Users\\test\\Desktop\\Finny截图\\Finny_20261228_120000.png",
+            "clipboard": true,
+        }))
+    }
+
+    fn finny_record(&self, action: &str) -> Result<Value, Trouble> {
+        self.record_actions.lock().unwrap().push(action.to_string());
+        if action == "start" {
+            Ok(json!({
+                "ok": true,
+                "recording": true,
+                "already_recording": false,
+                "path": "C:\\Users\\test\\Desktop\\Finny录屏\\Finny_rec_20261228_120000.avi",
+            }))
+        } else {
+            Ok(json!({
+                "ok": true,
+                "recording": false,
+                "was_recording": true,
+                "path": "C:\\Users\\test\\Desktop\\Finny录屏\\Finny_rec_20261228_120000.avi",
+                "seconds": 8.0,
+                "frames": 80,
+            }))
+        }
     }
 }
 
@@ -1094,6 +1128,66 @@ fn test_pet_quit_does_not_trigger_spurious_tts_on_shutdown() {
         !spoken_list.iter().any(|(t, _)| t == ack_done),
         "pet_quit must not speak ack_done during shutdown: {spoken_list:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression test: native screenshot, start recording, and stop recording voice commands execute
+/// directly against `Desktop::finny_screenshot`/`finny_record` with zero LLM call and without
+/// stopping an active background task (even when saying "停止录屏").
+#[test]
+fn test_mid_task_screenshot_and_screen_recording_do_not_interrupt_task() {
+    let dir = temp_dir_for("native_media_mid_task");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let desktop = FakeDesktop::new(Some(Arc::clone(&gate)), false);
+    let planner = MockPlanner::new("FEEDBACK|进行中");
+    let (companion, spoken, spoken_cvar) = make_test_companion(&dir);
+
+    let mut live = Live::new(
+        desktop.clone(),
+        planner,
+        Box::new(Core::new("test", live_core(), None)),
+        &dir.join("trace.jsonl"),
+        Setup {
+            no_hand_stop: true,
+            companion: Some(companion),
+            ..Setup::default()
+        },
+    )
+    .unwrap();
+
+    let desk_wait = desktop.clone();
+    let release = Arc::clone(&gate);
+    let spoken_c = Arc::clone(&spoken);
+    let cvar_c = Arc::clone(&spoken_cvar);
+    let listen: kalino_engine::live::Listen = Box::new(move |begin| {
+        assert!(desk_wait.wait_execute_started(Duration::from_secs(3)));
+
+        let mut u1 = begin();
+        (u1.heard)("帮我截个图", true, false);
+        (u1.done)(Default::default());
+        assert!(wait_for_spoken(&spoken_c, &cvar_c, "截好图", Duration::from_secs(3)));
+
+        let mut u2 = begin();
+        (u2.heard)("开始录屏", true, false);
+        (u2.done)(Default::default());
+        assert!(wait_for_spoken(&spoken_c, &cvar_c, "开始录屏", Duration::from_secs(3)));
+
+        let mut u3 = begin();
+        (u3.heard)("停止录屏", true, false);
+        (u3.done)(Default::default());
+        assert!(wait_for_spoken(&spoken_c, &cvar_c, "8秒", Duration::from_secs(3)));
+
+        let (lock, cond) = &*release;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+        Ok(())
+    });
+
+    let res = live.run("帮我整理文档", 5.0, &[], 0.0, Some(listen));
+
+    assert_eq!(res.status, "done", "background task must complete normally without being stopped by 停止录屏");
+    assert_eq!(desktop.screenshot_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*desktop.record_actions.lock().unwrap(), vec!["start".to_string(), "stop".to_string()]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

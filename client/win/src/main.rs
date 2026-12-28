@@ -27,6 +27,9 @@ mod chat;
 #[cfg(any(windows, test))]
 mod named;
 mod pet;
+// [finny hook]
+#[cfg(any(windows, test))]
+mod media;
 #[cfg(windows)]
 mod win;
 

@@ -8,7 +8,10 @@
 - **6 种人设语音（3 女 3 男 × 可爱 / 冷淡 / 热情）**：
   - 女声：`female_cute`（软萌可爱）/ `female_cool`（清冷御姐）/ `female_warm`（元气热情）
   - 男声：`male_cute`（阳光少年）/ `male_cool`（高冷沉稳）/ `male_warm`（热情开朗）
-  - 内置升级版 **Microsoft Edge Neural TTS**（最新 `api.msedgeservices.com` 神经语音 + Windows 原生 `msacm32` MP3 解码）+ **Windows 10/11 WinRT OneCore / SAPI5** 离线兜底；并支持在 `companion.json` 中一键接入 **OpenAI 兼容 / 硅基流动 CosyVoice / 火山豆包** 等超拟真云端语音。
+  - 内置升级版 **Microsoft Edge Neural TTS**（最新 `api.msedgeservices.com` 神经语音 + 自动读取 Windows 系统代理/`HTTPS_PROXY` 隧道 + Windows 原生 `msacm32` MP3 解码）+ **纯进程内 Win32 COM SAPI5** 离线兜底（彻底零 PowerShell/CMD 弹窗）；并支持在 `companion.json` 中一键接入 **OpenAI 兼容 / 硅基流动 CosyVoice / 火山豆包** 等超拟真云端语音。
+- **原生一键截屏 + 屏幕录制（零弹窗、零延迟、不打断任务）**：
+  - **一键截屏**：语音说“截图 / 帮我截个图 / 截屏”，或在桌宠右键菜单点击「一键截图」，毫秒级原声 GDI 静默抓屏（桌宠自动隐身），自动无损 PNG 保存到 `桌面\Finny截图\` **并同步复制到剪贴板**（可直接 Ctrl+V 粘贴到微信/QQ/飞书），绝不再乱开 PowerShell、相机或文件夹。
+  - **原生录屏**：语音说“开始录屏 / 停止录屏”，或点击桌宠右键菜单「开始录屏 / 停止录屏」，纯 Rust 后台录制标准 Motion-JPEG `.avi` 视频到 `桌面\Finny录屏\`，无需 ffmpeg 或第三方录屏软件，Windows 原生直接播放；说“停止录屏”不会误停正在执行的后台任务。
 - **高准确语音识别 + 精准屏幕点击**：
   - 默认开启**整句识别确认（`wait_final`）**、中文桌面高频热词、**扬声器自回声过滤**与桌宠实时回显「听到：xxx / 执行：xxx」；支持一键接入 **硅基流动 SenseVoiceSmall / OpenAI Whisper** 云端高精识别（断网自动回落本地 Qwen3-ASR）。
   - 默认关闭盲跑批处理（`blind: false`）、开启无损 PNG 截图、放宽 Windows UI Automation 超时并开启任务完成复核（`check_done: 1`），大幅提升对话框/输入框定位准确率。
@@ -83,6 +86,7 @@ cargo build --release --manifest-path client/win/Cargo.toml --bin kalino-agent
 
 随时说出以下口令即可零延迟生效（执行任务期间也不会打断后台动作）：
 - 停止任务：“停止”、“停下”、“别动”、“暂停”
+- 截屏录屏：“截图 / 帮我截个图 / 截屏”、“开始录屏 / 帮我录一下屏”、“停止录屏 / 结束录屏 / 录完了”
 - 切换音色：“换可爱女声”、“换冷淡男声”、“换热情女声”等
 - 切换装扮：“换樱花粉装扮”、“换薄荷装扮”、“换星空紫装扮”、“换奶油金装扮”、“换暗夜黑装扮”、“换深海蓝装扮”
 - 切换特效：“换星光特效”、“换赛博特效”、“换火焰特效”、“换光环特效”、“换极简特效”

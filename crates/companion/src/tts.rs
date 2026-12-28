@@ -298,6 +298,315 @@ fn connect_tcp_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<
     Err(format!("TCP connect to {host}:{port} failed: {last_err}"))
 }
 
+fn is_local_or_bypassed(host: &str, no_proxy: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "localhost" || h == "127.0.0.1" || h == "::1" || h.ends_with(".local") {
+        return true;
+    }
+    for entry in no_proxy.split([',', ';']) {
+        let pat = entry.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "*" || pat == "<local>" && !h.contains('.') {
+            return true;
+        }
+        let pat = pat.trim_start_matches('*');
+        if let Some(suffix) = pat.strip_prefix('.') {
+            if h == suffix || h.ends_with(pat) {
+                return true;
+            }
+        } else if h == pat || h.ends_with(&format!(".{pat}")) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn read_windows_system_proxy(https: bool) -> Option<(String, String)> {
+    use std::ptr;
+
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_DWORD: u32 = 4;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let mut hkey: isize = 0;
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+        return None;
+    }
+    struct KeyGuard(isize);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = KeyGuard(hkey);
+
+    let read_dword = |name: &str| -> Option<u32> {
+        let w = to_wide(name);
+        let mut ty = 0u32;
+        let mut val = 0u32;
+        let mut len = 4u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                w.as_ptr(),
+                ptr::null_mut(),
+                &mut ty,
+                &mut val as *mut u32 as *mut u8,
+                &mut len,
+            )
+        };
+        (rc == 0 && ty == REG_DWORD).then_some(val)
+    };
+    let read_str = |name: &str| -> Option<String> {
+        let w = to_wide(name);
+        let mut ty = 0u32;
+        let mut len = 0u32;
+        let rc = unsafe {
+            RegQueryValueExW(hkey, w.as_ptr(), ptr::null_mut(), &mut ty, ptr::null_mut(), &mut len)
+        };
+        if rc != 0 || len == 0 || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize / 2) + 1];
+        let mut actual = (buf.len() * 2) as u32;
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                w.as_ptr(),
+                ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut actual,
+            )
+        };
+        if rc2 != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+
+    if read_dword("ProxyEnable") != Some(1) {
+        return None;
+    }
+    let server = read_str("ProxyServer")?;
+    let override_list = read_str("ProxyOverride").unwrap_or_default();
+    let chosen = parse_windows_proxy_server(&server, https)?;
+    Some((chosen, override_list))
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_proxy_server(server: &str, https: bool) -> Option<String> {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        return Some(if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("http://{trimmed}")
+        });
+    }
+    let want = if https { "https" } else { "http" };
+    let mut fallback = None;
+    for part in trimmed.split(';') {
+        if let Some((scheme, addr)) = part.split_once('=') {
+            let s = scheme.trim().to_ascii_lowercase();
+            let a = addr.trim();
+            if a.is_empty() {
+                continue;
+            }
+            let normalized = if a.contains("://") { a.to_string() } else { format!("http://{a}") };
+            if s == want {
+                return Some(normalized);
+            }
+            if s == "http" && fallback.is_none() {
+                fallback = Some(normalized);
+            }
+        }
+    }
+    fallback
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn resolve_proxy_for(host: &str, https: bool) -> Option<String> {
+    let env_no_proxy = std::env::var("NO_PROXY")
+        .ok()
+        .or_else(|| std::env::var("no_proxy").ok())
+        .unwrap_or_default();
+    if is_local_or_bypassed(host, &env_no_proxy) {
+        return None;
+    }
+    let env_keys: &[&str] = if https {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    for key in env_keys {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && (trimmed.starts_with("http://") || trimmed.starts_with("https://") || !trimmed.contains("://")) {
+                return Some(if trimmed.contains("://") {
+                    trimmed.to_string()
+                } else {
+                    format!("http://{trimmed}")
+                });
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some((proxy_url, override_list)) = read_windows_system_proxy(https) {
+            if !is_local_or_bypassed(host, &override_list) {
+                return Some(proxy_url);
+            }
+        }
+    }
+    None
+}
+
+fn connect_via_http_proxy(
+    proxy_url: &str,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let rest = proxy_url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| proxy_url.trim().strip_prefix("https://"))
+        .unwrap_or(proxy_url.trim());
+    let authority = rest.split('/').next().unwrap_or("");
+    let (auth, host_port) = match authority.rsplit_once('@') {
+        Some((a, hp)) => (Some(a), hp),
+        None => (None, authority),
+    };
+    let (proxy_host, proxy_port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let close = after_open.find(']').ok_or_else(|| "invalid IPv6 proxy host".to_string())?;
+        let h = &after_open[..close];
+        let p = after_open[close + 1..]
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(8080);
+        (h.to_string(), p)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        let port = p.parse::<u16>().map_err(|_| format!("invalid proxy port: {p}"))?;
+        (h.to_string(), port)
+    } else {
+        (host_port.to_string(), 8080)
+    };
+    if proxy_host.is_empty() {
+        return Err("empty proxy host".into());
+    }
+
+    let mut stream = connect_tcp_with_timeout(&proxy_host, proxy_port, timeout)?;
+    let target = if target_host.contains(':') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+    let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+    if let Some(creds) = auth {
+        let encoded = base64_encode(creds.as_bytes());
+        let _ = write!(&mut req, "Proxy-Authorization: Basic {encoded}\r\n");
+    }
+    req.push_str("Proxy-Connection: Keep-Alive\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("proxy CONNECT write failed: {e}"))?;
+
+    let mut resp = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while resp.len() < 8192 {
+        match stream.read(&mut byte) {
+            Ok(0) => return Err("proxy closed connection during CONNECT".into()),
+            Ok(_) => {
+                resp.push(byte[0]);
+                if resp.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("proxy CONNECT read failed: {e}")),
+        }
+    }
+    let head = String::from_utf8_lossy(&resp);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err(format!("proxy CONNECT rejected with HTTP {status}"));
+    }
+    Ok(stream)
+}
+
+/// Open a TCP stream to `(host, port)`, automatically tunneling via env or Windows system HTTP proxy when configured.
+fn connect_for_target(host: &str, port: u16, https: bool, timeout: Duration) -> Result<TcpStream, String> {
+    if let Some(proxy_url) = resolve_proxy_for(host, https) {
+        match connect_via_http_proxy(&proxy_url, host, port, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(proxy_err) => {
+                // Fall back to direct connect if proxy is unreachable (e.g., stale proxy setting).
+                if let Ok(direct) = connect_tcp_with_timeout(host, port, timeout) {
+                    return Ok(direct);
+                }
+                return Err(format!("via proxy {proxy_url}: {proxy_err}"));
+            }
+        }
+    }
+    connect_tcp_with_timeout(host, port, timeout)
+}
+
 fn generate_hex_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -847,7 +1156,7 @@ impl EdgeTts {
             return Err(("Edge WSS URL missing host".into(), None));
         }
 
-        let tcp = connect_tcp_with_timeout(host_name, port, self.timeout).map_err(|e| (e, None))?;
+        let tcp = connect_for_target(host_name, port, true, self.timeout).map_err(|e| (e, None))?;
         let tls = tls_config().map_err(|e| (e, None))?;
         let server_name = ServerName::try_from(host_name.to_string())
             .map_err(|e| (format!("invalid TLS host: {e}"), None))?;
@@ -1063,184 +1372,309 @@ fn header_contains_audio_path(header: &[u8]) -> bool {
     })
 }
 
-/// Windows SAPI5 local offline TTS fallback.
+/// Windows SAPI5 local offline TTS fallback (pure in-process Win32 COM — zero PowerShell/CMD subprocesses).
 #[derive(Debug, Clone, Default)]
 pub struct SapiTts;
 
 #[cfg(windows)]
-struct TempFileGuard(std::path::PathBuf);
+mod win_sapi_com {
+    use super::{escape_xml, AudioClip};
+    use crate::persona::VoicePersona;
+    use std::ffi::c_void;
+    use std::ptr;
 
-#[cfg(windows)]
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+    const COINIT_MULTITHREADED: u32 = 0x0;
+    const CLSCTX_ALL: u32 = 0x17;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+    const SPF_IS_XML: u32 = 0x0008;
+    const SPF_IS_NOT_XML: u32 = 0x0010;
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const SAPI_SAMPLE_RATE: u32 = 22_050;
+    const SAPI_CHANNELS: u16 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
     }
-}
 
-impl TtsBackend for SapiTts {
-    fn name(&self) -> &'static str {
-        "sapi5"
+    #[repr(C, packed(1))]
+    #[derive(Clone, Copy)]
+    struct WaveFormatEx {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
     }
 
-    #[cfg(windows)]
-    fn synthesize(&self, text: &str, persona: VoicePersona) -> Result<AudioClip, String> {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
+    // Verified against Windows SDK / MinGW sapi51.h & .NET SAPIEngineTypes.cs
+    const CLSID_SP_VOICE: Guid = Guid {
+        data1: 0x9674_9377,
+        data2: 0x3391,
+        data3: 0x11d2,
+        data4: [0x9e, 0xe3, 0x00, 0xc0, 0x4f, 0x79, 0x73, 0x96],
+    };
+    const IID_ISP_VOICE: Guid = Guid {
+        data1: 0x6c44_df74,
+        data2: 0x72b9,
+        data3: 0x4992,
+        data4: [0xa1, 0xec, 0xef, 0x99, 0x6e, 0x04, 0x22, 0xd4],
+    };
+    const CLSID_SP_STREAM: Guid = Guid {
+        data1: 0x715d_9c59,
+        data2: 0x4442,
+        data3: 0x11d2,
+        data4: [0x96, 0x05, 0x00, 0xc0, 0x4f, 0x8e, 0xe6, 0x28],
+    };
+    const IID_ISP_STREAM: Guid = Guid {
+        data1: 0x12e3_cca9,
+        data2: 0x7518,
+        data3: 0x44c5,
+        data4: [0xa5, 0xe7, 0xba, 0x5a, 0x79, 0xcb, 0x92, 0x9e],
+    };
+    const SPDFID_WAVEFORMATEX: Guid = Guid {
+        data1: 0xc31a_dbae,
+        data2: 0x527f,
+        data3: 0x4ff5,
+        data4: [0xa2, 0x30, 0xf6, 0x2b, 0xb6, 0x1f, 0xf7, 0x0c],
+    };
 
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const SAPI_TIMEOUT: Duration = Duration::from_secs(15);
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+        fn CreateStreamOnHGlobal(
+            h_global: *mut c_void,
+            f_delete_on_release: i32,
+            ppstm: *mut *mut c_void,
+        ) -> i32;
+        fn GetHGlobalFromStream(pstm: *mut c_void, phglobal: *mut *mut c_void) -> i32;
+    }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+        fn GlobalSize(h_mem: *mut c_void) -> usize;
+    }
+
+    struct ComInitGuard {
+        should_uninit: bool,
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct ComPtr(*mut c_void);
+
+    impl ComPtr {
+        fn is_null(&self) -> bool {
+            self.0.is_null()
+        }
+
+        unsafe fn vtable_entry(&self, index: usize) -> *const c_void {
+            let vtbl = *(self.0 as *const *const *const c_void);
+            *vtbl.add(index)
+        }
+    }
+
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+                    let release: FnRelease = std::mem::transmute(self.vtable_entry(2));
+                    let _ = release(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn synthesize(text: &str, persona: VoicePersona) -> Result<AudioClip, String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err("empty text".into());
         }
 
-        let spec = persona.spec();
-        let wav_path = std::env::temp_dir().join(format!("finny_sapi_{}.wav", generate_hex_id()));
-        let guard = TempFileGuard(wav_path.clone());
-
-        let script = r#"
-$done = $false
-try {
-    Add-Type -AssemblyName System.Runtime.WindowsRuntime
-    $null = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime]
-    $null = [Windows.Storage.Streams.DataReader, Windows.Storage.Streams, ContentType=WindowsRuntime]
-    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-    })[0]
-    $synth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer
-    try {
-        $wantGender = if ($env:FINNY_TTS_GENDER -eq 'Male') {
-            [Windows.Media.SpeechSynthesis.VoiceGender]::Male
-        } else {
-            [Windows.Media.SpeechSynthesis.VoiceGender]::Female
+        let init_hr = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
+        if init_hr < 0 && init_hr != RPC_E_CHANGED_MODE {
+            return Err(format!("COM CoInitializeEx failed: 0x{:08X}", init_hr as u32));
         }
-        $zhVoices = @([Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.Language -like 'zh-*' })
-        $pick = $zhVoices | Where-Object { $_.Gender -eq $wantGender -and $_.DisplayName -match 'Natural|Neural|Xiaoxiao|Yunxi' } | Select-Object -First 1
-        if (-not $pick) { $pick = $zhVoices | Where-Object { $_.Gender -eq $wantGender } | Select-Object -First 1 }
-        if (-not $pick) { $pick = $zhVoices | Select-Object -First 1 }
-        if ($pick) { $synth.Voice = $pick }
-        $rate = [int]$env:FINNY_TTS_RATE
-        $speakingRate = 1.0 + ($rate * 0.05)
-        if ($speakingRate -lt 0.6) { $speakingRate = 0.6 }
-        if ($speakingRate -gt 1.6) { $speakingRate = 1.6 }
-        try { $synth.Options.SpeakingRate = $speakingRate } catch {}
-        $op = $synth.SynthesizeTextToStreamAsync($env:FINNY_TTS_TEXT)
-        $task = $asTaskGeneric.MakeGenericMethod([Windows.Media.SpeechSynthesis.SpeechSynthesisStream]).Invoke($null, @($op))
-        $stream = $task.GetAwaiter().GetResult()
-        $size = [uint32]$stream.Size
-        if ($size -gt 44) {
-            $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0))
-            $loadOp = $reader.LoadAsync($size)
-            $loadTask = $asTaskGeneric.MakeGenericMethod([uint32]).Invoke($null, @($loadOp))
-            $null = $loadTask.GetAwaiter().GetResult()
-            $bytes = New-Object byte[] $size
-            $reader.ReadBytes($bytes)
-            [System.IO.File]::WriteAllBytes($env:FINNY_TTS_OUT, $bytes)
-            $reader.Dispose()
-            $done = $true
-        }
-        $stream.Dispose()
-    } finally {
-        $synth.Dispose()
-    }
-} catch {
-    $done = $false
-}
-if (-not $done) {
-    Add-Type -AssemblyName System.Speech
-    $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
-    try {
-        $gender = if ($env:FINNY_TTS_GENDER -eq 'Male') {
-            [System.Speech.Synthesis.VoiceGender]::Male
-        } else {
-            [System.Speech.Synthesis.VoiceGender]::Female
-        }
-        try {
-            $s.SelectVoiceByHints($gender, [System.Speech.Synthesis.VoiceAge]::NotSet, 0, [System.Globalization.CultureInfo]::GetCultureInfo('zh-CN'))
-        } catch {
-            try { $s.SelectVoiceByHints($gender) } catch {}
-        }
-        $rate = [int]$env:FINNY_TTS_RATE
-        if ($rate -lt -10) { $rate = -10 }
-        if ($rate -gt 10) { $rate = 10 }
-        $s.Rate = $rate
-        $s.SetOutputToWaveFile($env:FINNY_TTS_OUT)
-        $s.Speak($env:FINNY_TTS_TEXT)
-    } finally {
-        $s.Dispose()
-    }
-}
-"#;
+        let _com_guard = ComInitGuard { should_uninit: init_hr >= 0 };
 
-        let mut child = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ])
-            .env("FINNY_TTS_TEXT", trimmed)
-            .env("FINNY_TTS_OUT", &guard.0)
-            .env("FINNY_TTS_GENDER", spec.sapi_gender)
-            .env("FINNY_TTS_RATE", spec.sapi_rate.clamp(-10, 10).to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("failed to launch Windows SAPI5 synthesizer: {e}"))?;
+        // 1. Create in-memory IStream backed by HGlobal.
+        let mut raw_istream: *mut c_void = ptr::null_mut();
+        let hr = unsafe { CreateStreamOnHGlobal(ptr::null_mut(), 1, &mut raw_istream) };
+        if hr < 0 || raw_istream.is_null() {
+            return Err(format!("CreateStreamOnHGlobal failed: 0x{:08X}", hr as u32));
+        }
+        let istream = ComPtr(raw_istream);
 
-        let stderr_reader = child.stderr.take().map(|mut err_pipe| {
-            std::thread::spawn(move || {
-                let mut buf = String::new();
-                let _ = err_pipe.read_to_string(&mut buf);
-                buf
-            })
-        });
+        // 2. Create ISpStream and bind it to our memory IStream with 22.05kHz 16-bit mono PCM.
+        let mut raw_sp_stream: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_SP_STREAM,
+                ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_ISP_STREAM,
+                &mut raw_sp_stream,
+            )
+        };
+        if hr < 0 || raw_sp_stream.is_null() {
+            return Err(format!("CoCreateInstance(CLSID_SpStream) failed: 0x{:08X}", hr as u32));
+        }
+        let sp_stream = ComPtr(raw_sp_stream);
 
-        let deadline = Instant::now() + SAPI_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        if let Some(handle) = stderr_reader {
-                            let _ = handle.join();
-                        }
-                        return Err("Windows SAPI5 synthesis timed out".into());
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(handle) = stderr_reader {
-                        let _ = handle.join();
-                    }
-                    return Err(format!("Windows SAPI5 wait failed: {e}"));
-                }
-            }
+        let block_align = SAPI_CHANNELS * 2;
+        let wfx = WaveFormatEx {
+            w_format_tag: WAVE_FORMAT_PCM,
+            n_channels: SAPI_CHANNELS,
+            n_samples_per_sec: SAPI_SAMPLE_RATE,
+            n_avg_bytes_per_sec: SAPI_SAMPLE_RATE * u32::from(block_align),
+            n_block_align: block_align,
+            w_bits_per_sample: 16,
+            cb_size: 0,
         };
 
-        let stderr = stderr_reader
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default();
-
-        if !status.success() {
-            return Err(format!(
-                "Windows SAPI5 exited with status {status}: {}",
-                stderr.trim()
-            ));
+        // ISpStream::SetBaseStream is vtable slot 15.
+        type FnSetBaseStream = unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const Guid,
+            *const WaveFormatEx,
+        ) -> i32;
+        let hr = unsafe {
+            let set_base: FnSetBaseStream = std::mem::transmute(sp_stream.vtable_entry(15));
+            set_base(sp_stream.0, istream.0, &SPDFID_WAVEFORMATEX, &wfx)
+        };
+        if hr < 0 {
+            return Err(format!("ISpStream::SetBaseStream failed: 0x{:08X}", hr as u32));
         }
 
-        let bytes = std::fs::read(&guard.0)
-            .map_err(|e| format!("failed to read Windows SAPI5 WAV output: {e}"))?;
-        parse_wav_pcm(&bytes)
+        // 3. Create ISpVoice and direct its output into our memory ISpStream.
+        let mut raw_voice: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_SP_VOICE,
+                ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_ISP_VOICE,
+                &mut raw_voice,
+            )
+        };
+        if hr < 0 || raw_voice.is_null() {
+            return Err(format!("CoCreateInstance(CLSID_SpVoice) failed: 0x{:08X}", hr as u32));
+        }
+        let voice = ComPtr(raw_voice);
+
+        // ISpVoice::SetOutput is vtable slot 13.
+        type FnSetOutput = unsafe extern "system" fn(*mut c_void, *mut c_void, i32) -> i32;
+        let hr = unsafe {
+            let set_output: FnSetOutput = std::mem::transmute(voice.vtable_entry(13));
+            set_output(voice.0, sp_stream.0, 0)
+        };
+        if hr < 0 {
+            return Err(format!("ISpVoice::SetOutput failed: 0x{:08X}", hr as u32));
+        }
+
+        // ISpVoice::SetRate is vtable slot 28.
+        let spec = persona.spec();
+        type FnSetRate = unsafe extern "system" fn(*mut c_void, i32) -> i32;
+        let _ = unsafe {
+            let set_rate: FnSetRate = std::mem::transmute(voice.vtable_entry(28));
+            set_rate(voice.0, i32::from(spec.sapi_rate.clamp(-10, 10)))
+        };
+
+        // ISpVoice::Speak is vtable slot 20. Try SAPI XML for Chinese gender selection first,
+        // then fall back to plain text if the machine lacks a matching language voice.
+        type FnSpeak = unsafe extern "system" fn(*mut c_void, *const u16, u32, *mut u32) -> i32;
+        let speak: FnSpeak = unsafe { std::mem::transmute(voice.vtable_entry(20)) };
+        let xml = format!(
+            "<voice optional=\"Language=804;Gender={}\">{}</voice>",
+            spec.sapi_gender,
+            escape_xml(trimmed)
+        );
+        let xml_w: Vec<u16> = xml.encode_utf16().chain(Some(0)).collect();
+        let hr = unsafe { speak(voice.0, xml_w.as_ptr(), SPF_IS_XML, ptr::null_mut()) };
+        if hr < 0 {
+            let plain_w: Vec<u16> = trimmed.encode_utf16().chain(Some(0)).collect();
+            let hr2 = unsafe { speak(voice.0, plain_w.as_ptr(), SPF_IS_NOT_XML, ptr::null_mut()) };
+            if hr2 < 0 {
+                return Err(format!("ISpVoice::Speak failed: 0x{:08X}", hr2 as u32));
+            }
+        }
+
+        // Detach stream from voice & close ISpStream (vtable slot 18) before reading HGlobal.
+        let _ = unsafe {
+            let set_output: FnSetOutput = std::mem::transmute(voice.vtable_entry(13));
+            set_output(voice.0, ptr::null_mut(), 0)
+        };
+        type FnClose = unsafe extern "system" fn(*mut c_void) -> i32;
+        let _ = unsafe {
+            let close: FnClose = std::mem::transmute(sp_stream.vtable_entry(18));
+            close(sp_stream.0)
+        };
+        if istream.is_null() {
+            return Err("memory IStream unexpectedly null".into());
+        }
+
+        let mut hglobal: *mut c_void = ptr::null_mut();
+        let hr = unsafe { GetHGlobalFromStream(istream.0, &mut hglobal) };
+        if hr < 0 || hglobal.is_null() {
+            return Err(format!("GetHGlobalFromStream failed: 0x{:08X}", hr as u32));
+        }
+
+        let total_bytes = unsafe { GlobalSize(hglobal) };
+        let aligned = total_bytes - (total_bytes % 2);
+        if aligned == 0 {
+            return Err("Windows COM SAPI5 synthesized empty audio".into());
+        }
+        let locked = unsafe { GlobalLock(hglobal) };
+        if locked.is_null() {
+            return Err("GlobalLock failed on SAPI5 memory buffer".into());
+        }
+        let raw_slice = unsafe { std::slice::from_raw_parts(locked as *const u8, aligned) };
+        let (chunks, _) = raw_slice.as_chunks::<2>();
+        let pcm_i16: Vec<i16> = chunks.iter().map(|&b| i16::from_le_bytes(b)).collect();
+        unsafe {
+            let _ = GlobalUnlock(hglobal);
+        }
+
+        Ok(AudioClip {
+            sample_rate: SAPI_SAMPLE_RATE,
+            channels: SAPI_CHANNELS,
+            pcm_i16,
+        })
+    }
+}
+
+impl TtsBackend for SapiTts {
+    fn name(&self) -> &'static str {
+        "sapi5_com"
+    }
+
+    #[cfg(windows)]
+    fn synthesize(&self, text: &str, persona: VoicePersona) -> Result<AudioClip, String> {
+        win_sapi_com::synthesize(text, persona)
     }
 
     #[cfg(not(windows))]
@@ -1442,7 +1876,7 @@ pub(crate) fn send_http_request(
     req_buf: &[u8],
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
-    let tcp = connect_tcp_with_timeout(&parsed.host, parsed.port, timeout)?;
+    let tcp = connect_for_target(&parsed.host, parsed.port, parsed.https, timeout)?;
     let raw_response = if parsed.https {
         let tls = tls_config()?;
         let server_name = ServerName::try_from(parsed.host.clone())
@@ -1975,5 +2409,37 @@ mod tests {
         );
         assert!(fallback.contains("speech.platform.bing.com"));
         assert!(fallback.contains("TrustedClientToken="));
+    }
+
+    #[test]
+    fn test_windows_proxy_server_parsing_and_bypass_matching() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890", true).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891", true).as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891", false).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;ftp=127.0.0.1:2121", true).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(parse_windows_proxy_server("   ", true), None);
+
+        assert!(is_local_or_bypassed("127.0.0.1", ""));
+        assert!(is_local_or_bypassed("localhost", ""));
+        assert!(is_local_or_bypassed("api.internal.local", "<local>;*.internal.local"));
+        assert!(is_local_or_bypassed("sub.example.com", ".example.com"));
+        assert!(!is_local_or_bypassed("api.msedgeservices.com", "localhost;127.*;*.local"));
+        assert!(is_local_or_bypassed("any.host.com", "*"));
+
+        assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
+        assert_eq!(base64_encode(b"a"), "YQ==");
+        assert_eq!(base64_encode(b"ab"), "YWI=");
     }
 }

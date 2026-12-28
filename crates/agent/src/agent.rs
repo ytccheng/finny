@@ -322,6 +322,17 @@ impl Agent {
                 }
                 Response::ok(json!({"ok": true}))
             }
+            // [finny hook] Native screenshot & screen recording endpoints (zero PowerShell/LLM)
+            ("POST", "/finny/screenshot") => Response::ok(self.desktop.finny_screenshot()?),
+            ("POST", "/finny/record") => {
+                let body = if req.body.is_empty() {
+                    serde_json::Map::new()
+                } else {
+                    wire::decode(&req.body)?
+                };
+                let action = body.get("action").and_then(Value::as_str).unwrap_or("status");
+                Response::ok(self.desktop.finny_record(action)?)
+            }
             _ => not_found(),
         })
     }

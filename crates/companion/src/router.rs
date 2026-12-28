@@ -14,6 +14,9 @@ pub enum LocalCommand {
     SetEffect(EffectId),
     SetRoam(bool),
     SetMute(bool),
+    Screenshot,
+    StartRecord,
+    StopRecord,
 }
 
 /// Classification outcome from the mid-task side-channel LLM router.
@@ -487,6 +490,163 @@ fn match_effect(lower: &str, bare: &str) -> Option<EffectId> {
     None
 }
 
+fn match_record(lower: &str, bare: &str) -> Option<LocalCommand> {
+    const STOP_REC_ZH: &[&str] = &[
+        "停止录屏",
+        "停掉录屏",
+        "结束录屏",
+        "关闭录屏",
+        "关掉录屏",
+        "停止录制",
+        "结束录制",
+        "停掉录制",
+        "停止录像",
+        "结束录像",
+        "录屏停止",
+        "录屏结束",
+        "别录屏了",
+        "不要录屏了",
+        "不录屏了",
+        "别录了",
+        "不录了",
+        "录好了",
+        "录完了",
+    ];
+    const STOP_REC_EN: &[&str] = &[
+        "stop recording",
+        "end recording",
+        "finish recording",
+        "stop screen recording",
+        "stop screen record",
+    ];
+    if contains_any(bare, STOP_REC_ZH) || contains_any(lower, STOP_REC_EN) {
+        return Some(LocalCommand::StopRecord);
+    }
+
+    // Negation guard for starting a recording
+    const NEGATED_REC_ZH: &[&str] = &[
+        "别录屏",
+        "不要录屏",
+        "不用录屏",
+        "不要开始录屏",
+        "别开始录屏",
+        "不用开始录屏",
+        "不要录制",
+        "别录制",
+    ];
+    const NEGATED_REC_EN: &[&str] = &[
+        "don't record",
+        "dont record",
+        "do not record",
+        "no recording",
+    ];
+    if contains_any(bare, NEGATED_REC_ZH) || contains_any(lower, NEGATED_REC_EN) {
+        return None;
+    }
+
+    // Compound workflow guard (e.g. "把录屏发给小明" / "打开录屏文件夹")
+    const COMPOUND_REC_ZH: &[&str] = &[
+        "发给", "发送", "传给", "分享", "上传", "打开", "播放", "查看", "删除", "删掉", "剪辑",
+        "编辑", "重命名", "刚才", "那个", "这段", "文件夹", "目录", "软件",
+    ];
+    const COMPOUND_REC_EN: &[&str] = &[
+        "send", "share", "upload", "open", "play", "delete", "edit", "folder", "last recording",
+    ];
+    if contains_any(bare, COMPOUND_REC_ZH) || contains_any(lower, COMPOUND_REC_EN) {
+        return None;
+    }
+
+    const START_REC_ZH: &[&str] = &[
+        "开始录屏",
+        "启动录屏",
+        "开启录屏",
+        "录屏",
+        "录个屏",
+        "录一下屏",
+        "录制屏幕",
+        "开始录制屏幕",
+        "录一下屏幕",
+        "开始录像",
+    ];
+    const START_REC_EN: &[&str] = &[
+        "start recording",
+        "record screen",
+        "record my screen",
+        "start screen recording",
+        "screen record",
+    ];
+    if contains_any(bare, START_REC_ZH) || contains_any(lower, START_REC_EN) {
+        return Some(LocalCommand::StartRecord);
+    }
+    None
+}
+
+fn match_screenshot(lower: &str, bare: &str) -> Option<LocalCommand> {
+    const NEGATED_SHOT_ZH: &[&str] = &[
+        "别截图",
+        "不要截图",
+        "不用截图",
+        "别截屏",
+        "不要截屏",
+        "不用截屏",
+        "别截",
+        "不要截",
+    ];
+    const NEGATED_SHOT_EN: &[&str] = &[
+        "don't screenshot",
+        "dont screenshot",
+        "do not screenshot",
+        "don't take a screenshot",
+        "do not take a screenshot",
+        "no screenshot",
+    ];
+    if contains_any(bare, NEGATED_SHOT_ZH) || contains_any(lower, NEGATED_SHOT_EN) {
+        return None;
+    }
+
+    // Compound workflow guard: multi-step tasks involving an image/screenshot go to the planner
+    const COMPOUND_SHOT_ZH: &[&str] = &[
+        "发给", "发送", "传给", "分享", "粘贴到", "放到", "放进", "拖到", "上传", "打开", "查看",
+        "看看", "删除", "删掉", "编辑", "裁剪", "标注", "翻译", "识别", "分析", "刚才", "那张",
+        "这张", "文件夹", "目录", "工具",
+    ];
+    const COMPOUND_SHOT_EN: &[&str] = &[
+        "send", "share", "paste", "upload", "open", "delete", "crop", "edit", "translate",
+        "folder", "that screenshot", "last screenshot", "previous screenshot",
+    ];
+    if contains_any(bare, COMPOUND_SHOT_ZH) || contains_any(lower, COMPOUND_SHOT_EN) {
+        return None;
+    }
+
+    const SHOT_ZH: &[&str] = &[
+        "截图",
+        "截屏",
+        "截个图",
+        "截个屏",
+        "截一下图",
+        "截一下屏",
+        "截一张图",
+        "截一张屏",
+        "截张图",
+        "截张屏",
+        "拍个屏",
+        "抓取屏幕",
+        "截取屏幕",
+    ];
+    const SHOT_EN: &[&str] = &[
+        "screenshot",
+        "take a screenshot",
+        "capture screen",
+        "capture the screen",
+        "screen capture",
+        "screen shot",
+    ];
+    if contains_any(bare, SHOT_ZH) || contains_any(lower, SHOT_EN) {
+        return Some(LocalCommand::Screenshot);
+    }
+    None
+}
+
 /// Match zero-latency stop phrases and local companion control commands.
 /// Respects Chinese and English negations such as `"别停"` and `"don't stop"`.
 pub fn match_local_command(text: &str) -> Option<LocalCommand> {
@@ -497,13 +657,19 @@ pub fn match_local_command(text: &str) -> Option<LocalCommand> {
     let lower = normalize_lower(text);
     let bare = lexicon::bare(text);
 
-    // Handle explicit roam-off phrases containing stop words before generic stop check
+    // Handle explicit roam-off and stop-recording phrases containing stop words before generic stop check
     if contains_any(&bare, &["停止跑动", "停在原地"]) || contains_any(&lower, &["stop roaming"]) {
         return Some(LocalCommand::SetRoam(false));
+    }
+    if let Some(rec) = match_record(&lower, &bare) {
+        return Some(rec);
     }
 
     if is_stop_command(text) {
         return Some(LocalCommand::Stop);
+    }
+    if let Some(shot) = match_screenshot(&lower, &bare) {
+        return Some(shot);
     }
     if let Some(muted) = match_mute(&lower, &bare) {
         return Some(LocalCommand::SetMute(muted));
@@ -868,5 +1034,43 @@ mod tests {
         assert!(prompt.contains("FEEDBACK|"));
         assert!(prompt.contains("MODIFY|"));
         assert!(prompt.contains("IGNORE|"));
+    }
+
+    #[test]
+    fn test_local_screenshot_and_record_commands() {
+        // Direct screenshot requests
+        assert_eq!(match_local_command("截图"), Some(LocalCommand::Screenshot));
+        assert_eq!(match_local_command("帮我截个图"), Some(LocalCommand::Screenshot));
+        assert_eq!(match_local_command("小鳍，截一下屏"), Some(LocalCommand::Screenshot));
+        assert_eq!(match_local_command("take a screenshot"), Some(LocalCommand::Screenshot));
+        assert_eq!(match_local_command("capture the screen"), Some(LocalCommand::Screenshot));
+
+        // Negated or compound screenshot tasks must NOT be hijacked
+        assert_eq!(match_local_command("别截图"), None);
+        assert_eq!(match_local_command("不要截屏"), None);
+        assert_eq!(match_local_command("don't take a screenshot"), None);
+        assert_eq!(match_local_command("把刚才的截图发给小明"), None);
+        assert_eq!(match_local_command("把截图放到对话框里"), None);
+        assert_eq!(match_local_command("打开截图文件夹"), None);
+        assert_eq!(match_local_command("send the screenshot to Alice"), None);
+
+        // Direct screen recording start & stop (StopRecord must beat generic Stop!)
+        assert_eq!(match_local_command("开始录屏"), Some(LocalCommand::StartRecord));
+        assert_eq!(match_local_command("帮我录一下屏"), Some(LocalCommand::StartRecord));
+        assert_eq!(match_local_command("start screen recording"), Some(LocalCommand::StartRecord));
+        assert_eq!(match_local_command("record my screen"), Some(LocalCommand::StartRecord));
+
+        assert_eq!(match_local_command("停止录屏"), Some(LocalCommand::StopRecord));
+        assert_eq!(match_local_command("结束录屏"), Some(LocalCommand::StopRecord));
+        assert_eq!(match_local_command("录完了"), Some(LocalCommand::StopRecord));
+        assert_eq!(match_local_command("stop recording"), Some(LocalCommand::StopRecord));
+        assert_eq!(match_local_command("stop screen recording"), Some(LocalCommand::StopRecord));
+
+        // Negated or compound recording tasks must NOT be hijacked
+        assert_eq!(match_local_command("不要录屏"), None);
+        assert_eq!(match_local_command("别开始录屏"), None);
+        assert_eq!(match_local_command("don't record"), None);
+        assert_eq!(match_local_command("把刚才的录屏发给同事"), None);
+        assert_eq!(match_local_command("打开录屏文件夹"), None);
     }
 }

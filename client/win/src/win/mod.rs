@@ -4,7 +4,7 @@
 //! primary screen's top left; the picture is one pixel a logical unit, as a Mac's is one pixel a point.
 
 mod access;
-mod screen;
+pub(crate) mod screen;
 mod controls;
 mod board;
 mod input;
@@ -43,6 +43,8 @@ pub struct WinDesktop {
     input: Arc<Input>,
     apps: apps::Apps,
     controls: Option<controls::Controls>,
+    // [finny hook]
+    recorder: crate::media::recorder::ScreenRecorder,
 }
 
 /// Started by kalino start: gone with it, however it ends (the core names itself in KALINO_PARENT).
@@ -99,7 +101,8 @@ pub fn desktop() -> Arc<dyn Desktop> {
     let input = Arc::new(Input::new());
     ui::init(input.clone());
     Arc::new(WinDesktop { screen: screen::Screen::new(), covered: Mutex::new(None), input, apps: apps::Apps::new(),
-                          controls: controls::Controls::new() })
+                          controls: controls::Controls::new(),
+                          recorder: crate::media::recorder::ScreenRecorder::new() })
 }
 
 /// The agent's own thread, watching the user's keys too with `keys`: never returns.
@@ -248,5 +251,15 @@ impl Desktop for WinDesktop {
 
     fn playing(&self, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Error> {
         playing::stream(take)
+    }
+
+    // [finny hook] Native in-process screenshot & MJPEG screen recording
+    fn finny_screenshot(&self) -> Result<Value, Error> {
+        let frame = self.screen.grab()?;
+        crate::media::save_screenshot_frame(&frame).map_err(Error::Unable)
+    }
+
+    fn finny_record(&self, action: &str) -> Result<Value, Error> {
+        self.recorder.handle(action).map_err(Error::Unable)
     }
 }

@@ -879,6 +879,10 @@ fn beside(r: &Run, live: &Live, terminal: &Arc<Terminal>, made: &Arc<Mutex<Vec<M
                 pet_shared.push_pet(json!({"pet_panel": on}));
             }
         }
+        "pet_screenshot" => pet_shared.take_screenshot(),
+        "pet_record_toggle" => pet_shared.control_record("toggle"),
+        "pet_record_start" => pet_shared.control_record("start"),
+        "pet_record_stop" => pet_shared.control_record("stop"),
         _ => {}
     }));
     menu::beside(Arc::new(Mutex::new(m)), over);

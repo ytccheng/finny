@@ -807,6 +807,16 @@ impl Desktop for AgentDesktop {
         self.inner.send_in_order(fields.clone());
     }
 
+    // [finny hook]
+    fn finny_screenshot(&self) -> Result<Value, Trouble> {
+        Ok(Value::Object(self.inner.call("POST", "/finny/screenshot", Some(&json!({})))?))
+    }
+
+    // [finny hook]
+    fn finny_record(&self, action: &str) -> Result<Value, Trouble> {
+        Ok(Value::Object(self.inner.call("POST", "/finny/record", Some(&json!({"action": action})))?))
+    }
+
     fn listen(&self, on: bool, unless_within: Option<f64>) -> Result<(), Trouble> {
         let body = match unless_within {
             Some(s) => json!({"on": on, "unless_within": s}),

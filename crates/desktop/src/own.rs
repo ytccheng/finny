@@ -330,7 +330,7 @@ pub fn vocabulary(named: &[String]) -> Vec<String> {
     // [finny hook] concise high-frequency Chinese UI hotwords for reliable desktop voice control
     const FINNY_UI_HOTWORDS: &[&str] = &[
         "对话框", "输入框", "聊天框", "发送", "文件", "文件夹", "桌面", "关闭", "确定", "取消",
-        "复制", "粘贴", "停下来",
+        "复制", "粘贴", "停下来", "截图", "截屏", "录屏", "开始录屏", "停止录屏",
     ];
     let folders = FOLDERS.iter().flat_map(|path| lang::translations(path.rsplit('/').next().unwrap_or(path)));
     let mut out: Vec<String> = Vec::new();

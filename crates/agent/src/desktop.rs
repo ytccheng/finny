@@ -63,4 +63,11 @@ pub trait Desktop: Send + Sync {
     fn playing(&self, _take: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Error> {
         unable("what the computer plays cannot be recorded here")
     }
+    // [finny hook] Native in-process screenshot (save PNG + clipboard) and screen recording (.avi)
+    fn finny_screenshot(&self) -> Result<Value, Error> {
+        unable("native screenshot is not supported on this desktop")
+    }
+    fn finny_record(&self, _action: &str) -> Result<Value, Error> {
+        unable("native screen recording is not supported on this desktop")
+    }
 }
